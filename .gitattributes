@@ -1,0 +1,6 @@
+NewSynteticLaughter/audio/*.wav filter=lfs diff=lfs merge=lfs -text
+Environment_and_Laughter_Data/**/*.wav filter=lfs diff=lfs merge=lfs -text
+Environment_and_Laughter_Data/**/*.mp3 filter=lfs diff=lfs merge=lfs -text
+Environment_and_Laughter_Data/**/*.flac filter=lfs diff=lfs merge=lfs -text
+Environment_and_Laughter_Data/**/*.ogg filter=lfs diff=lfs merge=lfs -text
+Environment_and_Laughter_Data/**/*.m4a filter=lfs diff=lfs merge=lfs -text

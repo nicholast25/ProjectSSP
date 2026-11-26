@@ -489,13 +489,13 @@ AudioSet-Gillick positive sources provide positive windows only. AudioSet-Gillic
 
 ## 18. Synthetic pool construction
 
-### `build_synthetic_pools(sources, windows, environment_paths=None)`
+### `build_synthetic_pools(sources, environment_paths=None)`
 
-This method creates a dictionary that the synthetic sampler uses.
+This method creates a dictionary that the synthetic sampler uses. It reads source records directly. It does not create 349-frame label arrays for every source.
 
 The dictionary contains:
 
-- Clean LJSpeech base windows
+- Clean LJSpeech base windows with paths and start times
 - Laughter source paths and intervals
 - IRMAS and ESC-50 paths
 - Counts for each pool
@@ -737,7 +737,7 @@ It rejects negative requested counts. It also raises an error when a required ba
 The output structure is:
 
 ```text
-SyntheticLaughterData/
+NewSynteticLaughter/
     audio/
         synthetic_positive_000000.wav
         synthetic_positive_000001.wav
@@ -902,13 +902,13 @@ spec.loader.exec_module(prep)
 artifacts = prep.prepare_all(
     project_root,
     new_synthesis_root=project_root / "LJSpeech-1.1",
-    new_synthesis_laughter_root=project_root / "NewSynthesisData" / "laughter",
-    environment_root=project_root / "NewSynthesisData" / "environment noise",
+    new_synthesis_laughter_root=project_root / "Environment_and_Laughter_Data" / "laughter",
+    environment_root=project_root / "Environment_and_Laughter_Data" / "environment noise",
 )
 
 result = prep.save_synthetic_dataset(
     artifacts["pools"],
-    project_root / "NewSynteticLaughter" / "SyntheticLaughterData",
+    project_root / "NewSynteticLaughter",
     num_positive=100,
     num_negative=0,
     seed=42,

@@ -787,12 +787,29 @@ def build_real_windows(sources: list[Source]) -> list[Window]:
 
 
 def build_synthetic_pools(
-    sources: list[Source], windows: list[Window], environment_paths: Optional[list[str]] = None
+    sources: list[Source], environment_paths: Optional[list[str]] = None
 ) -> dict[str, Any]:
-    """Build synthesis pools exclusively from the separate new dataset."""
-    train_sources = [source for source in sources if source.split == "train"]
-    train_windows = [window for window in windows if window.split == "train"]
-    base_windows = [window for window in train_windows if window.window_type == "real_negative"]
+    """Build synthesis pools directly, without making frame labels for every source."""
+    train_sources = [
+        source for source in sources
+        if source.dataset == NEW_SYNTHESIS_DATASET and source.split == "train"
+    ]
+    base_windows = [
+        {
+            "window_id": f"{source.source_id}:real_negative:0:0.000",
+            "source_id": source.source_id,
+            "dataset": source.dataset,
+            "audio_path": source.audio_path,
+            "split": source.split or "train",
+            "start_sec": 0.0,
+            "duration_sec": WINDOW_SECONDS,
+            "label_intervals": [],
+            "labels": [],
+            "window_type": "real_negative",
+        }
+        for source in train_sources
+        if not source.intervals
+    ]
     laughter_sources = [
         {
             "source_id": source.source_id,
@@ -801,10 +818,10 @@ def build_synthetic_pools(
             "intervals": source.intervals,
         }
         for source in train_sources
-        if source.dataset == NEW_SYNTHESIS_DATASET and source.intervals
+        if source.intervals
     ]
     return {
-        "base_windows": [asdict(window) for window in base_windows],
+        "base_windows": base_windows,
         "laughter_sources": laughter_sources,
         "num_base_windows": len(base_windows),
         "num_laughter_sources": len(laughter_sources),
@@ -1551,21 +1568,31 @@ def prepare_all(
     windows = build_real_windows(sources)
 
     if new_synthesis_root is None:
-        candidates = [root / "LJSpeech-1.1", root / "NewSynthesisData", root / "new_synthesis_data"]
+        candidates = [
+            root / "LJSpeech-1.1",
+            root / "Environment_and_Laughter_Data",
+            root / "NewSynthesisData",
+            root / "new_synthesis_data",
+        ]
         new_synthesis_root = next((candidate for candidate in candidates if candidate.exists()), None)
     if new_synthesis_laughter_root is None:
-        candidate_laughter = root / "NewSynthesisData" / "laughter"
-        new_synthesis_laughter_root = candidate_laughter if candidate_laughter.exists() else None
+        candidates = [
+            root / "Environment_and_Laughter_Data" / "laughter",
+            root / "NewSynthesisData" / "laughter",
+        ]
+        new_synthesis_laughter_root = next((candidate for candidate in candidates if candidate.exists()), None)
     if environment_root is None:
-        candidate_environment = root / "NewSynthesisData" / "environment noise"
-        environment_root = candidate_environment if candidate_environment.exists() else None
+        candidates = [
+            root / "Environment_and_Laughter_Data" / "environment noise",
+            root / "NewSynthesisData" / "environment noise",
+        ]
+        environment_root = next((candidate for candidate in candidates if candidate.exists()), None)
     environment_paths, environment_summary = load_environment_audio_paths(environment_root)
     synthetic_sources = load_new_synthesis_sources(
         new_synthesis_root,
         laughter_root=new_synthesis_laughter_root,
     )
-    synthetic_windows = build_real_windows(synthetic_sources)
-    pools = build_synthetic_pools(synthetic_sources, synthetic_windows, environment_paths=environment_paths)
+    pools = build_synthetic_pools(synthetic_sources, environment_paths=environment_paths)
     pools["environment_summary"] = environment_summary
 
     write_jsonl(output / "source_manifest.jsonl", (asdict(source) for source in sources))
@@ -1582,7 +1609,7 @@ def prepare_all(
     write_jsonl(output / "synthetic_source_manifest.jsonl", (asdict(source) for source in synthetic_sources))
     write_jsonl(
         output / "synthetic_base_window_manifest.jsonl",
-        (asdict(window) for window in synthetic_windows if window.window_type == "real_negative"),
+        pools["base_windows"],
     )
     write_json(output / "synthetic_pool_manifest.json", pools)
     write_json(output / "label_duration_report.json", duration_report)
@@ -1608,7 +1635,6 @@ def prepare_all(
         "sources": sources,
         "windows": windows,
         "synthetic_sources": synthetic_sources,
-        "synthetic_windows": synthetic_windows,
         "synthetic_pools": pools,
         "label_duration_report": duration_report,
         "summary": summary,

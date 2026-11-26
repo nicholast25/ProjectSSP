@@ -1,0 +1,36 @@
+# Reference implementation and nested repositories
+LaughterSegmentation/
+ProjectSSP/
+
+# Raw datasets that are not part of this upload
+AMIcorpus/
+AudioSet-Gillick/
+YouSmile/
+LJSpeech-1.1/
+NewSynthesisData/
+conversational-speech-dataset/
+artifacts/
+tmp/
+
+# Dataset archives
+*.zip
+*.rar
+*.tar
+*.tar.bz2
+
+# Local Python state
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Ignore generated data outside the two selected data folders
+NewSynteticLaughter/**
+!NewSynteticLaughter/audio/
+!NewSynteticLaughter/audio/**
+!NewSynteticLaughter/labels/
+!NewSynteticLaughter/labels/**
+!NewSynteticLaughter/synthetic_manifest.jsonl
+
+# Environment data and source clips are explicitly included.
