@@ -1,3 +1,3 @@
 - notebooks: .ipynb, .py, packages requirement
 - NewSynteticLaughter: New Data Synthetic of Laughter; Pre-Synthesis/Base Audio (LJ-Speech_Datset): https://keithito.com/LJ-Speech-Dataset/
-- Environmental_and_Laughter_Data: Raw Laughter and Environment Noise audio
+- Environmental_and_Laughter_Data: Raw Laughter (Laughterscape n vs_release_16k) and Environment Noise audio (IRMAS & ESC)
