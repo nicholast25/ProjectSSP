@@ -13,36 +13,18 @@ laughter probability from each score.
 The Trainer uses binary cross-entropy and Dice loss. It excludes frames
 that use padded audio from the loss.
 
-## Data files
-
-| Path | Contents |
-| --- | --- |
-| [`notebooks/`](notebooks/) | A data preparation notebook, Python code, and package requirements. |
-| `artifacts/data_preparation/` | Manifests for real audio in the training, validation, and test sets. |
-| `data/NewSynteticLaughter/` | A synthetic manifest and an `audio/` directory. |
-| `data/LJSpeech-1.1/` | Base audio for synthetic data. [LJ Speech Dataset](https://keithito.com/LJ-Speech-Dataset/) |
-| `data/Environment_and_Laughter_Data/` | Laughter from Laughterscape and VocalSound. Noise from IRMAS and ESC-50. |
-
-A manifest lists the audio files and labels for a dataset. In this example, the
-manifest for real audio contains 6,493 windows. The synthetic manifest
-contains 100 windows with laughter. Approximately 1.5% of the windows in the
-mixed dataset are synthetic.
-
-## Prepare the 3 devices
-
-### Set up the project
+## Set up the project
 
 These commands use Windows x64 and Python 3.10. The GPU needs an NVIDIA
 driver that supports CUDA 13.
 
-1. Install Python 3.10 on each device.
-2. Install FFmpeg on each device.
-3. Add FFmpeg to `PATH` on each device.
-4. Use the same Git commit on each device.
-5. Open PowerShell in the project root on each device.
+1. Install Python 3.10.
+2. Install FFmpeg.
+3. Add FFmpeg to `PATH`.
+4. Open PowerShell in the project root.
 
-Create a virtual environment. Then install the CUDA builds of PyTorch and
-TorchVision and the packages in [requirements-train.txt](requirements-train.txt).
+Create a virtual environment. Install the CUDA builds of PyTorch and
+TorchVision. Install the packages in [requirements-train.txt](requirements-train.txt).
 
 ```powershell
 py -3.10 -m venv .venv
@@ -54,32 +36,46 @@ $python = ".\.venv\Scripts\python.exe"
 Use a different virtual environment for the packages in
 `notebooks/requirements_experiment.txt`.
 
-### Copy the data
+## Prepare the manifests
 
-1. If the real manifests are missing, run the notebook on one device. [Data preparation notebook](notebooks/laughter_data_preparation.ipynb)
-2. Copy the manifests and their audio files to each device.
-3. If a device uses different audio paths, change the `audio_path` values in its manifests.
-4. Keep the same rows in the same order.
-5. Keep the synthetic `audio/` directory next to `synthetic_manifest.jsonl`.
+A manifest lists the audio files and their labels.
+
+| Manifest | Audio |
+| --- | --- |
+| `artifacts/data_preparation/real_window_manifest_train.jsonl` | AMI and AudioSet-Gillick for training |
+| `data/NewSynteticLaughter/synthetic_manifest.jsonl` | Synthetic audio for training |
+| `artifacts/data_preparation/real_window_manifest_validation.jsonl` | AMI and AudioSet-Gillick for validation |
+| `artifacts/data_preparation/real_window_manifest_test.jsonl` | AMI, AudioSet-Gillick, and YouSmile for the final test |
+
+1. If a manifest is missing, run the data preparation notebook. [Data preparation notebook](notebooks/laughter_data_preparation.ipynb)
+2. If you move the real audio files, update the `audio_path` values in the real manifests.
+3. Keep the synthetic `audio/` directory next to `synthetic_manifest.jsonl`.
 
 The audio loader uses FFmpeg if SoundFile cannot decode a file. Git ignores
 the local audio files and the manifests in `artifacts/`.
 
-## Use the 3 devices
+## Start a run
 
-Each run uses one device at a time. Each run starts from the same Omine
-checkpoint. Each run uses seed 42, a limit of 2,500 steps, and the same real
-validation manifest.
+Use the same real validation manifest, encoder layer count, and step limit
+for both runs. Use a different output directory for each run.
 
-| Device | Task |
+### Select the encoder blocks
+
+Wav2Vec2 has 24 Transformer encoder blocks. The option
+`--train_last_n_layers` selects how many blocks to train from the end of
+the encoder. The Trainer also updates the laughter head.
+
+| Value | Parameters that the Trainer updates |
 | --- | --- |
-| 1 | Start the run with real audio. |
-| 2 | Start the run with real and synthetic audio. |
-| 3 | Continue either run from its last complete checkpoint. |
+| `4` | Blocks 21 through 24 and the laughter head |
+| `8` | Blocks 17 through 24 and the laughter head |
+| `0` | The laughter head only |
+| Omit the option | The full model |
 
-## Start the runs
+### Select the training manifests
 
-Open PowerShell in the project root. Set the variables below on each device.
+Set the variables in PowerShell from the project root. The examples use
+four encoder blocks.
 
 ```powershell
 $python = ".\.venv\Scripts\python.exe"
@@ -87,30 +83,29 @@ $real = "artifacts/data_preparation/real_window_manifest_train.jsonl"
 $synthetic = "data/NewSynteticLaughter/synthetic_manifest.jsonl"
 $val = "artifacts/data_preparation/real_window_manifest_validation.jsonl"
 $common = @("--validation_manifest", $val, "--seed", "42", "--max_steps", "2500",
-            "--ignore_data_skip", "false", "--save_total_limit", "2",
-            "--load_best_model_at_end", "true")
+            "--train_last_n_layers", "4", "--ignore_data_skip", "false",
+            "--save_total_limit", "2", "--load_best_model_at_end", "true")
 ```
 
-Run this command for real audio on device 1.
+Pass the real training manifest to use real audio.
 
 ```powershell
-& $python -m src.train --train_manifest $real --output_dir output/real-only @common
+& $python -m src.train --train_manifest $real --output_dir output/real-only-last4 @common
 ```
 
-Run this command for real and synthetic audio on device 2.
+Pass both training manifests to use real and synthetic audio.
 
 ```powershell
-& $python -m src.train --train_manifest $real $synthetic --output_dir output/real-plus-synthetic @common
+& $python -m src.train --train_manifest $real $synthetic --output_dir output/real-plus-synthetic-last4 @common
 ```
 
-The option `--train_manifest` accepts one or more manifest paths. The Trainer
-uses the windows from all the specified manifests. The option
-`--validation_manifest` accepts one real validation manifest.
+The Trainer uses the windows from all paths in `--train_manifest`.
+The option `--validation_manifest` accepts one manifest.
 
 ### Trainer defaults
 
 - The Trainer stops after 2,500 steps.
-- The batch size is 5 windows on each device for training and validation.
+- The batch size is 5 windows for training and validation.
 - The Trainer uses one training batch for each optimizer step. It uses only full batches.
 - The initial learning rate is `5e-6`. The rate decreases linearly with 0 warmup steps.
 - PyTorch AdamW uses an epsilon of `1e-6` and a weight decay of 0.
@@ -124,27 +119,10 @@ validation F1. At the end of a run, the Trainer saves the model with the
 best validation F1 in the run directory. The run directory also contains
 the audio feature extractor.
 
-## Continue a run on device 3
-
-The first checkpoint is `checkpoint-250`. Each checkpoint contains
-the model weights and the state of the Trainer. It also contains the state
-of the optimizer, scheduler, and random-number generator.
-
-1. Wait until the Trainer saves a complete checkpoint.
-2. Stop the run on the source device.
-3. Copy the full run directory to device 3.
-4. Keep the same path from the project root.
-5. Use the same command for that run on device 3.
-6. Add `--resume_from_checkpoint` and the path of the last complete checkpoint.
-
-The example continues the run with real audio from step 250. The option
-`--ignore_data_skip false` tells the Trainer to skip the batches that it
-processed before the checkpoint.
-
-```powershell
-$checkpoint = "output/real-only/checkpoint-250"
-& $python -m src.train --train_manifest $real --output_dir output/real-only @common --resume_from_checkpoint $checkpoint
-```
+To resume a run, use the same manifests and layer count.
+Add `--resume_from_checkpoint` and the checkpoint path to the command.
+The option `--ignore_data_skip false` tells the Trainer to skip the batches
+that it processed before the checkpoint.
 
 ## Compare the results
 
