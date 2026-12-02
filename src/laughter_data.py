@@ -74,7 +74,7 @@ class WindowDataset(Dataset[AudioWindow]):
 
 
 class LaughterDataCollator:
-    """Normalize and pad audio, then sample labels at the encoder frame centers."""
+    """Normalize and pad audio, then sample labels on the released model's grid."""
 
     def __init__(
         self, feature_extractor: Wav2Vec2FeatureExtractor, config: Wav2Vec2Config
@@ -86,15 +86,17 @@ class LaughterDataCollator:
             receptive_field += (kernel - 1) * stride
             stride *= step
         starts = np.arange(0, WINDOW_SAMPLES - receptive_field + 1, stride)
-        self.frame_ends = starts + receptive_field
-        self.frame_centers_sec = (starts + (receptive_field - 1) / 2) / SR
+        self.label_samples = np.linspace(0, WINDOW_SAMPLES - 1, starts.size, dtype=int)
+        self.min_audio_samples = np.maximum(
+            starts + receptive_field, self.label_samples + 1
+        )
 
     def __call__(self, windows: list[AudioWindow]) -> dict[str, torch.Tensor]:
         waveforms = []
         targets = []
         for window in windows:
             audio = window["waveform"]
-            valid_frames = self.frame_ends <= len(audio)
+            valid_frames = self.min_audio_samples <= len(audio)
             if audio.ndim != 1 or len(audio) > WINDOW_SAMPLES or not valid_frames.any():
                 raise ValueError(
                     "Expected mono audio with at least one frame and at most 7 seconds"
@@ -102,8 +104,10 @@ class LaughterDataCollator:
 
             is_laughter = np.zeros_like(valid_frames)
             for interval in window["intervals"]:
-                is_laughter |= (self.frame_centers_sec >= interval["start_sec"]) & (
-                    self.frame_centers_sec < interval["end_sec"]
+                start = round(interval["start_sec"] * SR)
+                end = round(interval["end_sec"] * SR)
+                is_laughter |= (self.label_samples >= start) & (
+                    self.label_samples < end
                 )
 
             waveforms.append(audio)

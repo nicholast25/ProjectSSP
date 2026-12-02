@@ -10,6 +10,7 @@ LJSpeech-1.1/
 NewSynthesisData/
 conversational-speech-dataset/
 artifacts/
+/output/
 tmp/
 
 # Dataset archives
