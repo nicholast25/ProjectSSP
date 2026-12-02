@@ -7,9 +7,11 @@ from pathlib import Path
 import torch
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from torch.nn.functional import binary_cross_entropy_with_logits
 from torch.utils.data import ConcatDataset
 from transformers import (
+    EvalPrediction,
     HfArgumentParser,
     Trainer,
     TrainingArguments,
@@ -73,6 +75,23 @@ class LaughterTrainer(Trainer):
         return (loss, outputs) if return_outputs else loss
 
 
+def window_detection_metrics(prediction: EvalPrediction) -> dict[str, float]:
+    """Score detection of any laughter within each window."""
+    labels = prediction.label_ids
+    logits = prediction.predictions.squeeze(-1)
+    predicted = ((logits >= 0) & (labels != IGNORE_INDEX)).any(axis=1)
+    expected = (labels == 1).any(axis=1)
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        expected, predicted, average="binary", zero_division=0
+    )
+    return {
+        "accuracy": float(accuracy_score(expected, predicted)),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1": float(f1),
+    }
+
+
 @dataclass
 class ManifestArguments:
     train_manifest: list[Path]
@@ -91,6 +110,8 @@ def train(config: TrainingArguments, manifests: ManifestArguments) -> None:
 
     # The dataset exposes raw audio and intervals for the collator to transform.
     config.remove_unused_columns = False
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
     set_seed(config.seed)
     feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(
         BACKBONE_ID, revision=BACKBONE_REVISION
@@ -109,11 +130,16 @@ def train(config: TrainingArguments, manifests: ManifestArguments) -> None:
         data_collator=LaughterDataCollator(feature_extractor, model.config),
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
+        compute_metrics=window_detection_metrics,
     )
-    trainer.train(resume_from_checkpoint=config.resume_from_checkpoint)
+    result = trainer.train(resume_from_checkpoint=config.resume_from_checkpoint)
     trainer.save_model()
+    trainer.save_metrics("train", result.metrics)
+    trainer.save_state()
     if config.should_save:
         feature_extractor.save_pretrained(config.output_dir)
+    if config.do_eval:
+        trainer.save_metrics("eval", trainer.evaluate())
 
 
 @dataclass
@@ -121,6 +147,13 @@ class LaughterTrainingArguments(TrainingArguments):
     output_dir: str = field(
         default_factory=lambda: datetime.now().strftime("output/%Y-%m-%d_%H-%M-%S")
     )
+
+    def __post_init__(self) -> None:
+        if self.fp16 is None:
+            self.fp16 = torch.cuda.is_available() and not (
+                self.use_cpu or self.bf16 or getattr(self, "no_cuda", False)
+            )
+        super().__post_init__()
 
 
 def parse_training_args(
@@ -133,17 +166,32 @@ def parse_training_args(
         else "evaluation_strategy"
     )
     parser.set_defaults(
+        do_train=True,
         learning_rate=5e-6,
-        weight_decay=0.01,
+        optim="adamw_torch",
+        adam_epsilon=1e-6,
+        weight_decay=0.0,
+        lr_scheduler_type="linear",
+        warmup_steps=0,
         num_train_epochs=5.0,
+        max_steps=2500,
         per_device_train_batch_size=5,
         per_device_eval_batch_size=5,
-        gradient_accumulation_steps=5,
+        gradient_accumulation_steps=1,
+        dataloader_drop_last=True,
+        ignore_data_skip=True,
+        fp16=None,
+        seed=42,
+        log_level="debug",
+        disable_tqdm=False,
         logging_steps=100,
-        save_strategy="epoch",
+        eval_steps=250,
+        save_strategy="steps",
+        save_steps=250,
         save_total_limit=1,
+        metric_for_best_model="f1",
         report_to="none",
-        **{eval_arg: "epoch"},
+        **{eval_arg: "steps"},
     )
     manifests, config = parser.parse_args_into_dataclasses(args)
     if config.do_eval and manifests.validation_manifest is None:

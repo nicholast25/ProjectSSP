@@ -8,6 +8,7 @@ import soundfile as sf
 import torch
 from safetensors.torch import save_file
 from transformers import (
+    EvalPrediction,
     TrainingArguments,
     Wav2Vec2Config,
     Wav2Vec2FeatureExtractor,
@@ -15,7 +16,7 @@ from transformers import (
 )
 
 from src.laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
-from src.train import LaughterTrainer, load_laughter_model
+from src.train import LaughterTrainer, load_laughter_model, window_detection_metrics
 
 
 class LaughterTrainingTest(unittest.TestCase):
@@ -94,6 +95,7 @@ class LaughterTrainingTest(unittest.TestCase):
                 data_collator=collate,
                 train_dataset=dataset,
                 eval_dataset=dataset,
+                compute_metrics=window_detection_metrics,
             )
             batch = collate([dataset[0], dataset[1]])
             self.assertEqual(tuple(batch["labels"].shape), (2, 349))
@@ -124,4 +126,20 @@ class LaughterTrainingTest(unittest.TestCase):
             expected = expected_bce + (1 - torch.stack(dice_scores).mean())
             torch.testing.assert_close(loss, expected)
             self.assertEqual(trainer.train().global_step, 1)
-            self.assertTrue(np.isfinite(trainer.evaluate()["eval_loss"]))
+            metrics = trainer.evaluate()
+            self.assertTrue(np.isfinite(metrics["eval_loss"]))
+            self.assertTrue(0 <= metrics["eval_f1"] <= 1)
+
+
+def test_window_detection_metrics_exclude_padding() -> None:
+    prediction = EvalPrediction(
+        predictions=np.array([[-1, 9], [0, -1], [-1, -1], [1, -1]])[..., None],
+        label_ids=np.array([[0, IGNORE_INDEX], [1, 0], [1, 0], [0, 0]]),
+    )
+
+    assert window_detection_metrics(prediction) == {
+        "accuracy": 0.5,
+        "precision": 0.5,
+        "recall": 0.5,
+        "f1": 0.5,
+    }

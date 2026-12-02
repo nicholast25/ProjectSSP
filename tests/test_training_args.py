@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+import torch
 from transformers import TrainingArguments
 
 from src.train import parse_training_args
@@ -16,15 +17,23 @@ def test_training_cli_defaults():
     assert Path(config.output_dir).parent == Path("output")
     assert config.learning_rate == 5e-6
     assert config.num_train_epochs == 5
-    assert config.max_steps == -1
+    assert config.max_steps == 2500
     assert config.per_device_train_batch_size == 5
     assert config.per_device_eval_batch_size == 5
-    assert config.gradient_accumulation_steps == 5
+    assert config.gradient_accumulation_steps == 1
+    assert config.do_train
     assert config.do_eval
-    assert config.save_strategy == "epoch"
-    assert config.dataloader_drop_last is False
-    assert config.metric_for_best_model is None
-    assert config.ignore_data_skip is False
+    assert config.eval_steps == config.save_steps == 250
+    assert config.save_strategy == "steps"
+    assert config.dataloader_drop_last is True
+    assert config.metric_for_best_model == "f1"
+    assert config.ignore_data_skip is True
+    assert config.optim == "adamw_torch"
+    assert config.adam_epsilon == 1e-6
+    assert config.weight_decay == 0
+    assert config.warmup_steps == 0
+    assert config.lr_scheduler_type == "linear"
+    assert config.fp16 == torch.cuda.is_available()
 
 
 def test_cli_flags_override_training_defaults():
@@ -65,3 +74,18 @@ def test_default_evaluation_requires_a_validation_manifest(capsys):
         "--validation_manifest is required when evaluation is enabled"
         in capsys.readouterr().err
     )
+
+
+def test_cpu_override_disables_automatic_fp16(monkeypatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    _, config = parse_training_args(
+        [
+            "--train_manifest",
+            "train.jsonl",
+            "--validation_manifest",
+            "val.jsonl",
+            "--use_cpu",
+        ]
+    )
+
+    assert config.fp16 is False

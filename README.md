@@ -18,12 +18,18 @@ manifests.
 uv run python -m src.train --train_manifest artifacts/data_preparation/real_window_manifest_train.jsonl --validation_manifest artifacts/data_preparation/real_window_manifest_validation.jsonl
 ```
 
-The defaults are five epochs, a learning rate of `5e-6`, and five audio windows
-per device per training or validation batch. The trainer combines gradients
-over five training batches per optimizer update. It evaluates and saves a
-checkpoint at the end of each epoch.
+The defaults match the reference run's normal mode. Training stops after
+2,500 optimizer updates. Training and validation use five windows per device
+per batch, and each training batch produces one optimizer update. Incomplete
+batches are dropped. Validation and checkpoint saving run every 250 updates,
+and logging runs every 100 updates. Validation reports accuracy, precision,
+recall, and F1 for detecting any laughter within a window. F1 ranks checkpoints.
+
+The starting learning rate is `5e-6`, with linear decay and zero warmup steps.
+The trainer uses PyTorch AdamW with the reference optimizer's effective
+epsilon of `1e-6` and weight decay of zero. FP16 is enabled by default on CUDA.
 The run writes to `output/<timestamp>`. Use `--output_dir` or other Trainer flags
-to override the defaults. Add `--fp16` to enable mixed precision on CUDA.
+to override the defaults.
 
 For a training-only run, pass `--eval_strategy no` on Transformers 5 or
 `--evaluation_strategy no` on Transformers 4.36.1. Pass additional training manifest paths after
