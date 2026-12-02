@@ -24,7 +24,8 @@ class LaughterTrainingTest(unittest.TestCase):
         config = Wav2Vec2Config(
             num_labels=1,
             hidden_size=8,
-            num_hidden_layers=1,
+            num_hidden_layers=2,
+            layerdrop=0.0,
             num_attention_heads=2,
             intermediate_size=16,
             conv_dim=(4,) * 7,
@@ -46,7 +47,13 @@ class LaughterTrainingTest(unittest.TestCase):
                 },
                 checkpoint,
             )
-            model = load_laughter_model(checkpoint, config)
+            model = load_laughter_model(checkpoint, config, train_last_n_layers=1)
+            expected_trainable = set(model.wav2vec2.encoder.layers[-1].parameters())
+            expected_trainable.update(model.classifier.parameters())
+            self.assertEqual(
+                {param for param in model.parameters() if param.requires_grad},
+                expected_trainable,
+            )
             torch.testing.assert_close(
                 model.classifier.weight, source_model.classifier.weight
             )
@@ -105,6 +112,9 @@ class LaughterTrainingTest(unittest.TestCase):
             )
             self.assertEqual(batch["labels"][1, -1].item(), 1)
 
+            model.train()
+            features = model.wav2vec2.feature_extractor(batch["input_values"])
+            self.assertFalse(features.requires_grad)
             loss, outputs = trainer.compute_loss(model, batch, return_outputs=True)
             valid = batch["labels"] != IGNORE_INDEX
             logits = outputs.logits.squeeze(-1)
@@ -126,6 +136,10 @@ class LaughterTrainingTest(unittest.TestCase):
             expected = expected_bce + (1 - torch.stack(dice_scores).mean())
             torch.testing.assert_close(loss, expected)
             self.assertEqual(trainer.train().global_step, 1)
+            for name, weights in source_model.state_dict().items():
+                if name.startswith(("wav2vec2.encoder.layers.1.", "classifier.")):
+                    continue
+                torch.testing.assert_close(model.state_dict()[name], weights)
             metrics = trainer.evaluate()
             self.assertTrue(np.isfinite(metrics["eval_loss"]))
             self.assertTrue(0 <= metrics["eval_f1"] <= 1)
