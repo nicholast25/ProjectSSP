@@ -35,7 +35,9 @@ class WindowDataset(Dataset[AudioWindow]):
                     continue
                 row = json.loads(line)
                 if row["split"] != split:
-                    raise ValueError(f"{manifest}:{line_number} must belong to {split!r}")
+                    raise ValueError(
+                        f"{manifest}:{line_number} must belong to {split!r}"
+                    )
 
                 path = manifest.parent / row["audio_path"]
                 if "label_intervals" in row:
@@ -43,7 +45,9 @@ class WindowDataset(Dataset[AudioWindow]):
                     intervals = row["label_intervals"]
                 else:
                     if split != "train":
-                        raise ValueError(f"{manifest}:{line_number} is a synthetic training window")
+                        raise ValueError(
+                            f"{manifest}:{line_number} is a synthetic training window"
+                        )
                     if not path.is_file():
                         # Exported manifests can contain absolute Windows paths from another machine.
                         filename = PureWindowsPath(row["audio_path"]).name
@@ -52,7 +56,9 @@ class WindowDataset(Dataset[AudioWindow]):
                     intervals = row["metadata"]["laughter"]
 
                 if not path.is_file():
-                    raise FileNotFoundError(f"{manifest}:{line_number} audio file is missing: {path}")
+                    raise FileNotFoundError(
+                        f"{manifest}:{line_number} audio file is missing: {path}"
+                    )
                 self.windows.append((path, start_sec, intervals))
 
         if not self.windows:
@@ -90,7 +96,9 @@ class LaughterDataCollator:
             audio = window["waveform"]
             valid_frames = self.frame_ends <= len(audio)
             if audio.ndim != 1 or len(audio) > WINDOW_SAMPLES or not valid_frames.any():
-                raise ValueError("Expected mono audio with at least one frame and at most 7 seconds")
+                raise ValueError(
+                    "Expected mono audio with at least one frame and at most 7 seconds"
+                )
 
             is_laughter = np.zeros_like(valid_frames)
             for interval in window["intervals"]:

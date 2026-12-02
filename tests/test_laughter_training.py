@@ -38,7 +38,9 @@ class LaughterTrainingTest(unittest.TestCase):
             # The real window starts one second into a 1.1-second recording.
             sf.write(root / "real.wav", np.zeros(17_600, dtype=np.float32), 16_000)
             sf.write(
-                root / "audio" / "synthetic.wav", np.zeros(112_000, dtype=np.float32), 16_000
+                root / "audio" / "synthetic.wav",
+                np.zeros(112_000, dtype=np.float32),
+                16_000,
             )
             manifest = root / "train.jsonl"
             rows = [
@@ -78,12 +80,16 @@ class LaughterTrainingTest(unittest.TestCase):
             batch = collate([dataset[0], dataset[1]])
             self.assertEqual(tuple(batch["labels"].shape), (2, 349))
             self.assertEqual(batch["attention_mask"][0].sum().item(), 1600)
-            self.assertEqual(batch["labels"][0, :5].tolist(), [1, 0, 0, 0, IGNORE_INDEX])
+            self.assertEqual(
+                batch["labels"][0, :5].tolist(), [1, 0, 0, 0, IGNORE_INDEX]
+            )
             self.assertEqual(batch["labels"][1, -1].item(), 1)
 
             loss, outputs = trainer.compute_loss(model, batch, return_outputs=True)
             valid = batch["labels"] != IGNORE_INDEX
-            expected = torch.nn.functional.cross_entropy(outputs.logits[valid], batch["labels"][valid])
+            expected = torch.nn.functional.cross_entropy(
+                outputs.logits[valid], batch["labels"][valid]
+            )
             torch.testing.assert_close(loss, expected)
             self.assertEqual(trainer.train().global_step, 1)
             self.assertTrue(np.isfinite(trainer.evaluate()["eval_loss"]))
