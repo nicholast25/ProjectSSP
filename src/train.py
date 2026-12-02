@@ -30,15 +30,34 @@ BACKBONE_REVISION = "569a6236e92bd5f7652a0420bfe9bb94c5664080"
 
 
 def load_laughter_model(
-    checkpoint: str | Path, config: Wav2Vec2Config
+    checkpoint: str | Path,
+    config: Wav2Vec2Config,
+    *,
+    train_last_n_layers: int | None = None,
 ) -> Wav2Vec2ForAudioFrameClassification:
-    """Restore the published encoder and one-score laughter head."""
+    """Restore the published weights and optionally freeze the early layers."""
+    if train_last_n_layers is not None and not (
+        0 <= train_last_n_layers <= config.num_hidden_layers
+    ):
+        raise ValueError(
+            f"--train_last_n_layers must be between 0 and {config.num_hidden_layers}"
+        )
+
     model = Wav2Vec2ForAudioFrameClassification(config)
     state = {
         name.removeprefix("audio_model."): tensor
         for name, tensor in load_file(checkpoint).items()
     }
     model.load_state_dict(state, strict=True)
+
+    if train_last_n_layers is not None:
+        model.requires_grad_(False)
+        model.freeze_feature_encoder()
+        first_trainable = config.num_hidden_layers - train_last_n_layers
+        for layer in model.wav2vec2.encoder.layers[first_trainable:]:
+            layer.requires_grad_(True)
+        model.classifier.requires_grad_(True)
+
     return model
 
 
@@ -98,7 +117,7 @@ class ManifestArguments:
     validation_manifest: Path | None = None
 
 
-def train(config: TrainingArguments, manifests: ManifestArguments) -> None:
+def train(config: "LaughterTrainingArguments", manifests: ManifestArguments) -> None:
     train_dataset = ConcatDataset(
         [WindowDataset(path, "train") for path in manifests.train_manifest]
     )
@@ -123,7 +142,9 @@ def train(config: TrainingArguments, manifests: ManifestArguments) -> None:
         label2id={"laughter": 0},
     )
     checkpoint = hf_hub_download(MODEL_ID, "model.safetensors", revision=MODEL_REVISION)
-    model = load_laughter_model(checkpoint, model_config)
+    model = load_laughter_model(
+        checkpoint, model_config, train_last_n_layers=config.train_last_n_layers
+    )
     trainer = LaughterTrainer(
         model=model,
         args=config,
@@ -148,17 +169,33 @@ class LaughterTrainingArguments(TrainingArguments):
         default_factory=lambda: datetime.now().strftime("output/%Y-%m-%d_%H-%M-%S")
     )
 
+    train_last_n_layers: int | None = field(
+        default=None,
+        metadata={
+            "help": "Train this many final encoder blocks and the laughter head. "
+            "Use 0 for head-only training. The default trains the full model."
+        },
+    )
+
     def __post_init__(self) -> None:
         if self.fp16 is None:
             self.fp16 = torch.cuda.is_available() and not (
                 self.use_cpu or self.bf16 or getattr(self, "no_cuda", False)
             )
         super().__post_init__()
+        if self.train_last_n_layers is not None and self.gradient_checkpointing:
+            checkpointing_kwargs = self.gradient_checkpointing_kwargs or {}
+            if checkpointing_kwargs.get("use_reentrant"):
+                raise ValueError("Layer freezing requires non-reentrant gradient checkpointing")
+            self.gradient_checkpointing_kwargs = {
+                "use_reentrant": False,
+                **checkpointing_kwargs,
+            }
 
 
 def parse_training_args(
     args: list[str] | None = None,
-) -> tuple[ManifestArguments, TrainingArguments]:
+) -> tuple[ManifestArguments, LaughterTrainingArguments]:
     parser = HfArgumentParser((ManifestArguments, LaughterTrainingArguments))
     eval_arg = (
         "eval_strategy"

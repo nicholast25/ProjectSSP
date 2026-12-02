@@ -18,6 +18,7 @@ def test_training_cli_defaults():
     assert config.learning_rate == 5e-6
     assert config.num_train_epochs == 5
     assert config.max_steps == 2500
+    assert config.train_last_n_layers is None
     assert config.per_device_train_batch_size == 5
     assert config.per_device_eval_batch_size == 5
     assert config.gradient_accumulation_steps == 1
@@ -53,6 +54,8 @@ def test_cli_flags_override_training_defaults():
             "1e-5",
             "--max_steps",
             "1",
+            "--train_last_n_layers",
+            "4",
             eval_flag,
             "no",
         ]
@@ -62,6 +65,7 @@ def test_cli_flags_override_training_defaults():
     assert config.output_dir == "custom-output"
     assert config.learning_rate == 1e-5
     assert config.max_steps == 1
+    assert config.train_last_n_layers == 4
     assert config.do_eval is False
 
 
