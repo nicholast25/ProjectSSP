@@ -38,3 +38,4 @@ NewSynteticLaughter/**
 data/
 .ruff_cache/
 uv.lock
+.env
