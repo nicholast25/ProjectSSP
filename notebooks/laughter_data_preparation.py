@@ -8,15 +8,17 @@ training-only pool for on-the-fly synthesis from a separate future dataset.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import random
 import shutil
 import subprocess
 import wave
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -28,6 +30,9 @@ try:
     import pedalboard
 except ImportError:  # Optional; NumPy/SciPy fallbacks remain available.
     pedalboard = None
+
+
+logger = logging.getLogger(__name__)
 
 
 SR = 16_000
@@ -57,8 +62,8 @@ class Source:
     duration_sec: float
     intervals: list[dict[str, float]]
     label_type: str
-    split: Optional[str] = None
-    group_id: Optional[str] = None
+    split: str | None = None
+    group_id: str | None = None
     duration_source: str = "unknown"
 
 
@@ -76,7 +81,7 @@ class Window:
     window_type: str
 
 
-def _float(value: Any, default: Optional[float] = None) -> Optional[float]:
+def _float(value: Any, default: float | None = None) -> float | None:
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return default
     text = str(value).strip()
@@ -123,13 +128,13 @@ def _ffprobe_path() -> str:
     return executable
 
 
-def _audio_duration_info(path: Path, fallback: Optional[float] = None) -> tuple[float, str]:
+def _audio_duration_info(path: Path, fallback: float | None = None) -> tuple[float, str]:
     try:
         if path.suffix.lower() == ".wav":
             with wave.open(str(path), "rb") as handle:
                 return handle.getnframes() / float(handle.getframerate()), "wave"
         return float(sf.info(str(path)).duration), "soundfile"
-    except Exception:
+    except (EOFError, OSError, wave.Error, sf.SoundFileError, ZeroDivisionError):
         try:
             command = [
                 _ffprobe_path(),
@@ -141,18 +146,18 @@ def _audio_duration_info(path: Path, fallback: Optional[float] = None) -> tuple[
                 "default=noprint_wrappers=1:nokey=1",
                 str(path),
             ]
-            result = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            result = subprocess.run(command, check=True, capture_output=True, text=True)
             duration = float(result.stdout.strip())
             if duration > 0:
                 return duration, "ffprobe"
-        except Exception:
-            pass
+        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+            logger.debug("FFprobe could not read duration for %s (%s)", path, error)
         if fallback is not None:
             return float(fallback), "fallback"
         raise RuntimeError(f"Could not read audio duration for {path}")
 
 
-def audio_duration(path: Path, fallback: Optional[float] = None) -> float:
+def audio_duration(path: Path, fallback: float | None = None) -> float:
     return _audio_duration_info(path, fallback=fallback)[0]
 
 
@@ -195,8 +200,8 @@ def relative_intervals(
 def intervals_to_labels(intervals: list[dict[str, float]]) -> list[int]:
     mask = np.zeros(WINDOW_SAMPLES, dtype=np.int8)
     for interval in intervals:
-        start = max(0, min(WINDOW_SAMPLES, int(round(interval["start_sec"] * SR))))
-        end = max(0, min(WINDOW_SAMPLES, int(round(interval["end_sec"] * SR))))
+        start = max(0, min(WINDOW_SAMPLES, round(interval["start_sec"] * SR)))
+        end = max(0, min(WINDOW_SAMPLES, round(interval["end_sec"] * SR)))
         if end > start:
             mask[start:end] = 1
     indices = np.linspace(0, WINDOW_SAMPLES - 1, MODEL_FRAMES, dtype=int)
@@ -240,7 +245,7 @@ def _load_with_ffmpeg(path: str | Path, start_sec: float, duration_sec: float) -
         str(SR),
         "pipe:1",
     ]
-    result = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result = subprocess.run(command, check=True, capture_output=True)
     return np.frombuffer(result.stdout, dtype=np.float32).copy()
 
 
@@ -248,8 +253,8 @@ def _load_audio(path: str | Path, start_sec: float, duration_sec: float) -> np.n
     path = str(path)
     try:
         info = sf.info(path)
-        start_frame = max(0, int(round(float(start_sec) * info.samplerate)))
-        frame_count = max(0, int(round(float(duration_sec) * info.samplerate)))
+        start_frame = max(0, round(float(start_sec) * info.samplerate))
+        frame_count = max(0, round(float(duration_sec) * info.samplerate))
         audio, source_sr = sf.read(
             path,
             start=start_frame,
@@ -258,7 +263,7 @@ def _load_audio(path: str | Path, start_sec: float, duration_sec: float) -> np.n
             always_2d=True,
         )
         return _resample_mono(audio, source_sr)
-    except Exception:
+    except (OSError, sf.SoundFileError, ValueError):
         return _load_with_ffmpeg(path, start_sec, duration_sec)
 
 
@@ -787,7 +792,7 @@ def build_real_windows(sources: list[Source]) -> list[Window]:
 
 
 def build_synthetic_pools(
-    sources: list[Source], environment_paths: Optional[list[str]] = None
+    sources: list[Source], environment_paths: list[str] | None = None
 ) -> dict[str, Any]:
     """Build synthesis pools directly, without making frame labels for every source."""
     train_sources = [
@@ -892,7 +897,7 @@ def _low_pass_filter(audio: np.ndarray, cutoff_hz: float, rng: np.random.Generat
         b, a = butter(5, cutoff_hz / (0.5 * SR), btype="low")
         padlen = min(len(audio) - 1, 3 * max(len(a), len(b)))
         return filtfilt(b, a, audio, padlen=padlen).astype(np.float32)
-    except Exception:
+    except (ValueError, np.linalg.LinAlgError):
         return audio
 
 
@@ -902,14 +907,14 @@ def _pedalboard_effect(audio: np.ndarray, effect: Any) -> np.ndarray:
     try:
         output = pedalboard.Pedalboard([effect])(audio.astype(np.float32), SR)
         return np.asarray(output, dtype=np.float32)
-    except Exception:
+    except (RuntimeError, ValueError):
         return audio
 
 
 def _change_speed(audio: np.ndarray, speed: float) -> np.ndarray:
     if len(audio) < 2 or abs(speed - 1.0) < 1e-3:
         return audio
-    new_length = max(2, int(round(len(audio) / speed)))
+    new_length = max(2, round(len(audio) / speed))
     old_x = np.linspace(0.0, 1.0, len(audio), endpoint=False)
     new_x = np.linspace(0.0, 1.0, new_length, endpoint=False)
     return np.interp(new_x, old_x, audio).astype(np.float32)
@@ -1159,7 +1164,7 @@ def augment_base_audio(
     rng: np.random.Generator,
     environment_paths: list[str],
     stage: str,
-    labels: Optional[np.ndarray] = None,
+    labels: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Apply the Omine/Data.py base-audio procedure around laughter insertion.
 
@@ -1266,7 +1271,7 @@ class SyntheticSampler:
         count = int(self.rng.integers(5, 31))
         used = 0
         for _ in range(count):
-            laugh, info = self._choose_laughter(apply_augmentation=False)
+            laugh, _ = self._choose_laughter(apply_augmentation=False)
             if len(laugh) < int(MIN_LAUGHTER_SECONDS * SR):
                 continue
             laugh, effects = augment_laughter_clip(laugh, self.rng)
