@@ -34,3 +34,6 @@ NewSynteticLaughter/**
 !NewSynteticLaughter/synthetic_manifest.jsonl
 
 # Environment data and source clips are explicitly included.
+data/
+.ruff_cache/
+uv.lock

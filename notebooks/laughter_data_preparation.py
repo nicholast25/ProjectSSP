@@ -8,15 +8,17 @@ training-only pool for on-the-fly synthesis from a separate future dataset.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import random
 import shutil
 import subprocess
 import wave
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -28,6 +30,9 @@ try:
     import pedalboard
 except ImportError:  # Optional; NumPy/SciPy fallbacks remain available.
     pedalboard = None
+
+
+logger = logging.getLogger(__name__)
 
 
 SR = 16_000
@@ -57,8 +62,8 @@ class Source:
     duration_sec: float
     intervals: list[dict[str, float]]
     label_type: str
-    split: Optional[str] = None
-    group_id: Optional[str] = None
+    split: str | None = None
+    group_id: str | None = None
     duration_source: str = "unknown"
 
 
@@ -76,7 +81,7 @@ class Window:
     window_type: str
 
 
-def _float(value: Any, default: Optional[float] = None) -> Optional[float]:
+def _float(value: Any, default: float | None = None) -> float | None:
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return default
     text = str(value).strip()
@@ -111,7 +116,10 @@ def write_jsonl(path: Path, rows: Iterable[Any]) -> None:
 
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=_jsonable), encoding="utf-8")
+    path.write_text(
+        json.dumps(value, indent=2, ensure_ascii=False, default=_jsonable),
+        encoding="utf-8",
+    )
 
 
 def _ffprobe_path() -> str:
@@ -123,13 +131,15 @@ def _ffprobe_path() -> str:
     return executable
 
 
-def _audio_duration_info(path: Path, fallback: Optional[float] = None) -> tuple[float, str]:
+def _audio_duration_info(
+    path: Path, fallback: float | None = None
+) -> tuple[float, str]:
     try:
         if path.suffix.lower() == ".wav":
             with wave.open(str(path), "rb") as handle:
                 return handle.getnframes() / float(handle.getframerate()), "wave"
         return float(sf.info(str(path)).duration), "soundfile"
-    except Exception:
+    except (EOFError, OSError, wave.Error, sf.SoundFileError, ZeroDivisionError):
         try:
             command = [
                 _ffprobe_path(),
@@ -141,25 +151,28 @@ def _audio_duration_info(path: Path, fallback: Optional[float] = None) -> tuple[
                 "default=noprint_wrappers=1:nokey=1",
                 str(path),
             ]
-            result = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            result = subprocess.run(command, check=True, capture_output=True, text=True)
             duration = float(result.stdout.strip())
             if duration > 0:
                 return duration, "ffprobe"
-        except Exception:
-            pass
+        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+            logger.debug("FFprobe could not read duration for %s (%s)", path, error)
         if fallback is not None:
             return float(fallback), "fallback"
         raise RuntimeError(f"Could not read audio duration for {path}")
 
 
-def audio_duration(path: Path, fallback: Optional[float] = None) -> float:
+def audio_duration(path: Path, fallback: float | None = None) -> float:
     return _audio_duration_info(path, fallback=fallback)[0]
 
 
 def merge_intervals(intervals: Iterable[dict[str, float]]) -> list[dict[str, float]]:
     valid = sorted(
-        ({"start_sec": float(x["start_sec"]), "end_sec": float(x["end_sec"])} for x in intervals
-         if float(x["end_sec"]) > float(x["start_sec"])),
+        (
+            {"start_sec": float(x["start_sec"]), "end_sec": float(x["end_sec"])}
+            for x in intervals
+            if float(x["end_sec"]) > float(x["start_sec"])
+        ),
         key=lambda x: (x["start_sec"], x["end_sec"]),
     )
     merged: list[dict[str, float]] = []
@@ -171,12 +184,18 @@ def merge_intervals(intervals: Iterable[dict[str, float]]) -> list[dict[str, flo
     return merged
 
 
-def intervals_overlap(start: float, end: float, interval: dict[str, float], guard: float = 0.0) -> bool:
-    return (interval["start_sec"] - guard) < end and (interval["end_sec"] + guard) > start
+def intervals_overlap(
+    start: float, end: float, interval: dict[str, float], guard: float = 0.0
+) -> bool:
+    return (interval["start_sec"] - guard) < end and (
+        interval["end_sec"] + guard
+    ) > start
 
 
 def relative_intervals(
-    intervals: list[dict[str, float]], start_sec: float, duration_sec: float = WINDOW_SECONDS
+    intervals: list[dict[str, float]],
+    start_sec: float,
+    duration_sec: float = WINDOW_SECONDS,
 ) -> list[dict[str, float]]:
     end_sec = start_sec + duration_sec
     output = []
@@ -195,8 +214,8 @@ def relative_intervals(
 def intervals_to_labels(intervals: list[dict[str, float]]) -> list[int]:
     mask = np.zeros(WINDOW_SAMPLES, dtype=np.int8)
     for interval in intervals:
-        start = max(0, min(WINDOW_SAMPLES, int(round(interval["start_sec"] * SR))))
-        end = max(0, min(WINDOW_SAMPLES, int(round(interval["end_sec"] * SR))))
+        start = max(0, min(WINDOW_SAMPLES, round(interval["start_sec"] * SR)))
+        end = max(0, min(WINDOW_SAMPLES, round(interval["end_sec"] * SR)))
         if end > start:
             mask[start:end] = 1
     indices = np.linspace(0, WINDOW_SAMPLES - 1, MODEL_FRAMES, dtype=int)
@@ -221,7 +240,9 @@ def _ffmpeg_path() -> str:
     return executable
 
 
-def _load_with_ffmpeg(path: str | Path, start_sec: float, duration_sec: float) -> np.ndarray:
+def _load_with_ffmpeg(
+    path: str | Path, start_sec: float, duration_sec: float
+) -> np.ndarray:
     command = [
         _ffmpeg_path(),
         "-v",
@@ -240,7 +261,7 @@ def _load_with_ffmpeg(path: str | Path, start_sec: float, duration_sec: float) -
         str(SR),
         "pipe:1",
     ]
-    result = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result = subprocess.run(command, check=True, capture_output=True)
     return np.frombuffer(result.stdout, dtype=np.float32).copy()
 
 
@@ -248,8 +269,8 @@ def _load_audio(path: str | Path, start_sec: float, duration_sec: float) -> np.n
     path = str(path)
     try:
         info = sf.info(path)
-        start_frame = max(0, int(round(float(start_sec) * info.samplerate)))
-        frame_count = max(0, int(round(float(duration_sec) * info.samplerate)))
+        start_frame = max(0, round(float(start_sec) * info.samplerate))
+        frame_count = max(0, round(float(duration_sec) * info.samplerate))
         audio, source_sr = sf.read(
             path,
             start=start_frame,
@@ -258,7 +279,7 @@ def _load_audio(path: str | Path, start_sec: float, duration_sec: float) -> np.n
             always_2d=True,
         )
         return _resample_mono(audio, source_sr)
-    except Exception:
+    except (OSError, sf.SoundFileError, ValueError):
         return _load_with_ffmpeg(path, start_sec, duration_sec)
 
 
@@ -269,7 +290,9 @@ def load_window_audio(path: str | Path, start_sec: float) -> np.ndarray:
     return audio[:WINDOW_SAMPLES]
 
 
-def load_interval_audio(path: str | Path, start_sec: float, end_sec: float) -> np.ndarray:
+def load_interval_audio(
+    path: str | Path, start_sec: float, end_sec: float
+) -> np.ndarray:
     duration = max(0.0, float(end_sec) - float(start_sec))
     return _load_audio(path, start_sec, duration)
 
@@ -309,8 +332,8 @@ def _source_from_json(path: Path, audio_path: Path, group_id: str) -> Source:
 
 
 def load_ami_sources(root: Path) -> list[Source]:
-    audio_root = root / "AMIcorpus" / "amicorpus"
-    label_root = root / "AMIcorpus" / "laughter_label"
+    audio_root = root / "data" / "AMIcorpus" / "amicorpus"
+    label_root = root / "data" / "AMIcorpus" / "laughter_label"
     labels = {path.stem: path for path in label_root.glob("*.json")}
     sources = []
     for audio_path in sorted(audio_root.rglob("*.wav")):
@@ -320,7 +343,9 @@ def load_ami_sources(root: Path) -> list[Source]:
         group_id = audio_path.stem[:6]
         sources.append(_source_from_json(label_path, audio_path, group_id))
     if len(sources) != len(labels):
-        raise ValueError(f"AMI audio/label mismatch: audio={len(sources)}, labels={len(labels)}")
+        raise ValueError(
+            f"AMI audio/label mismatch: audio={len(sources)}, labels={len(labels)}"
+        )
     return sources
 
 
@@ -343,22 +368,23 @@ def _annotation_intervals(row: pd.Series) -> list[dict[str, float]]:
 
 
 def load_audioset_sources(root: Path) -> list[Source]:
-    audio_root = root / "AudioSet-Gillick" / "annotations_audio"
+    audio_root = root / "data" / "AudioSet-Gillick"
     laughter_csv = _find_csv(audio_root, "clean_laughter_annotations.csv")
     distractor_csv = _find_csv(audio_root, "clean_distractor_annotations.csv")
     laughter = pd.read_csv(laughter_csv, dtype=str).fillna("")
     distractor = pd.read_csv(distractor_csv, dtype=str).fillna("")
 
     audio_by_id = {
-        path.stem.removeprefix("yt_"): path
-        for path in audio_root.glob("yt_*.mp3")
+        path.stem.removeprefix("yt_"): path for path in audio_root.glob("yt_*.mp3")
     }
     sources: list[Source] = []
 
     for file_id, group in laughter.groupby("FileID", sort=True):
         if file_id not in audio_by_id:
             continue
-        intervals = merge_intervals(i for _, row in group.iterrows() for i in _annotation_intervals(row))
+        intervals = merge_intervals(
+            i for _, row in group.iterrows() for i in _annotation_intervals(row)
+        )
         if not intervals:
             continue
         row0 = group.iloc[0]
@@ -404,7 +430,7 @@ def load_audioset_sources(root: Path) -> list[Source]:
 
 
 def load_yousmile_sources(root: Path) -> list[Source]:
-    data_root = root / "YouSmile"
+    data_root = root / "data" / "YouSmile"
     metadata_path = data_root / "temporal_combined_existing.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     sources = []
@@ -439,7 +465,11 @@ def load_yousmile_sources(root: Path) -> list[Source]:
 
 def _audio_files(root: Path) -> list[Path]:
     extensions = {".wav", ".flac", ".mp3", ".m4a", ".ogg"}
-    return sorted(path for path in root.rglob("*") if path.is_file() and path.suffix.lower() in extensions)
+    return sorted(
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in extensions
+    )
 
 
 def _environment_dataset_name(path: str | Path) -> str:
@@ -451,7 +481,9 @@ def _environment_dataset_name(path: str | Path) -> str:
     return "OtherEnvironment"
 
 
-def load_environment_audio_paths(root: str | Path | None) -> tuple[list[str], dict[str, int]]:
+def load_environment_audio_paths(
+    root: str | Path | None,
+) -> tuple[list[str], dict[str, int]]:
     """Collect IRMAS, ESC-50, and other environmental audio files."""
     if root is None:
         return [], {}
@@ -468,10 +500,16 @@ def load_environment_audio_paths(root: str | Path | None) -> tuple[list[str], di
 
 def _is_laughter_file(path: Path, laughter_root: Path) -> bool:
     """Keep laughter clips and exclude VocalSound cough/sigh/sneeze files."""
-    relative_parts = {part.lower() for part in path.relative_to(laughter_root).parts[:-1]}
+    relative_parts = {
+        part.lower() for part in path.relative_to(laughter_root).parts[:-1]
+    }
     stem = path.stem.lower()
     # Laughterscape's denoised directory contains laughter-only clips.
-    return "denoised" in relative_parts or "laughter" in relative_parts or "laughter" in stem
+    return (
+        "denoised" in relative_parts
+        or "laughter" in relative_parts
+        or "laughter" in stem
+    )
 
 
 def load_new_synthesis_sources(
@@ -506,7 +544,10 @@ def load_new_synthesis_sources(
     laughter_dir = Path(laughter_root).resolve() if laughter_root is not None else None
 
     sources: list[Source] = []
-    ljspeech_backgrounds = background_dir.name.lower() == "wavs" and root.name.lower().startswith("ljspeech")
+    ljspeech_backgrounds = (
+        background_dir.name.lower() == "wavs"
+        and root.name.lower().startswith("ljspeech")
+    )
     for audio_path in _audio_files(background_dir):
         if ljspeech_backgrounds:
             # LJSpeech utterances are used as one base example and padded or
@@ -529,7 +570,11 @@ def load_new_synthesis_sources(
         )
 
     laughter_files = (
-        [path for path in _audio_files(laughter_dir) if _is_laughter_file(path, laughter_dir)]
+        [
+            path
+            for path in _audio_files(laughter_dir)
+            if _is_laughter_file(path, laughter_dir)
+        ]
         if laughter_dir and laughter_dir.exists()
         else []
     )
@@ -553,7 +598,9 @@ def load_new_synthesis_sources(
     return sources
 
 
-def assign_splits(sources: list[Source], fold_id: int = 0, seed: int = SEED) -> list[Source]:
+def assign_splits(
+    sources: list[Source], fold_id: int = 0, seed: int = SEED
+) -> list[Source]:
     rng = random.Random(seed)
     output = [Source(**asdict(source)) for source in sources]
 
@@ -564,14 +611,24 @@ def assign_splits(sources: list[Source], fold_id: int = 0, seed: int = SEED) -> 
     test_group = groups[fold_id % len(groups)]
     val_group = groups[(fold_id + 1) % len(groups)]
     for source in ami:
-        source.split = "test" if source.group_id == test_group else "validation" if source.group_id == val_group else "train"
+        source.split = (
+            "test"
+            if source.group_id == test_group
+            else "validation"
+            if source.group_id == val_group
+            else "train"
+        )
 
     audioset = [source for source in output if source.dataset == "AudioSet-Gillick"]
     ids = np.arange(len(audioset))
     labels = np.array([source.label_type for source in audioset])
-    train_ids, temp_ids = train_test_split(ids, test_size=0.20, random_state=seed, stratify=labels)
+    train_ids, temp_ids = train_test_split(
+        ids, test_size=0.20, random_state=seed, stratify=labels
+    )
     temp_labels = labels[temp_ids]
-    val_ids, test_ids = train_test_split(temp_ids, test_size=0.50, random_state=seed, stratify=temp_labels)
+    val_ids, test_ids = train_test_split(
+        temp_ids, test_size=0.50, random_state=seed, stratify=temp_labels
+    )
     for index in train_ids:
         audioset[index].split = "train"
     for index in val_ids:
@@ -597,10 +654,13 @@ def validate_label_durations(
     differences up to ``tolerance_sec`` are accepted, because annotation and
     decoder durations can differ slightly due to rounding.
     """
+
     def measure(source: Source) -> tuple[Source, float, str]:
         if not source.intervals and source.duration_source == "annotation":
             return source, source.duration_sec, "annotation_no_labels"
-        measured, measured_source = _audio_duration_info(Path(source.audio_path), fallback=source.duration_sec)
+        measured, measured_source = _audio_duration_info(
+            Path(source.audio_path), fallback=source.duration_sec
+        )
         return source, measured, measured_source
 
     # MP3 duration probing starts a process per file, so use a small worker
@@ -614,9 +674,19 @@ def validate_label_durations(
         ends = [float(interval["end_sec"]) for interval in source.intervals]
         label_start = min(starts) if starts else None
         label_end = max(ends) if ends else None
-        start_violation = max(0.0, -(label_start or 0.0)) if label_start is not None else 0.0
-        end_violation = max(0.0, (label_end or 0.0) - measured_duration) if label_end is not None else 0.0
-        valid = start_violation <= tolerance_sec and end_violation <= tolerance_sec and measured_duration > 0
+        start_violation = (
+            max(0.0, -(label_start or 0.0)) if label_start is not None else 0.0
+        )
+        end_violation = (
+            max(0.0, (label_end or 0.0) - measured_duration)
+            if label_end is not None
+            else 0.0
+        )
+        valid = (
+            start_violation <= tolerance_sec
+            and end_violation <= tolerance_sec
+            and measured_duration > 0
+        )
         rows.append(
             {
                 "source_id": source.source_id,
@@ -626,7 +696,9 @@ def validate_label_durations(
                 "audio_duration_sec": float(measured_duration),
                 "declared_duration_source": source.duration_source,
                 "measured_duration_source": measured_source,
-                "duration_difference_sec": float(measured_duration - source.duration_sec),
+                "duration_difference_sec": float(
+                    measured_duration - source.duration_sec
+                ),
                 "label_start_sec": label_start,
                 "label_end_sec": label_end,
                 "start_violation_sec": start_violation,
@@ -644,7 +716,9 @@ def validate_label_durations(
             "sources": len(subset),
             "valid": sum(row["valid"] for row in subset),
             "invalid": sum(not row["valid"] for row in subset),
-            "max_end_violation_sec": max((row["end_violation_sec"] for row in subset), default=0.0),
+            "max_end_violation_sec": max(
+                (row["end_violation_sec"] for row in subset), default=0.0
+            ),
         }
     return {
         "tolerance_sec": tolerance_sec,
@@ -669,7 +743,8 @@ def repair_label_durations(
     their labels cannot extend past the audio they describe.
     """
     measured_durations = {
-        row["source_id"]: float(row["audio_duration_sec"]) for row in duration_report["rows"]
+        row["source_id"]: float(row["audio_duration_sec"])
+        for row in duration_report["rows"]
     }
     repaired: list[Source] = []
     corrections = []
@@ -679,13 +754,21 @@ def repair_label_durations(
         updated = Source(**asdict(source))
         if source.source_id in measured_durations:
             updated.duration_sec = measured_durations[source.source_id]
-            matching = next(row for row in duration_report["rows"] if row["source_id"] == source.source_id)
+            matching = next(
+                row
+                for row in duration_report["rows"]
+                if row["source_id"] == source.source_id
+            )
             updated.duration_source = matching["measured_duration_source"]
         original_intervals = [dict(interval) for interval in source.intervals]
         clipped_intervals = merge_intervals(
             {
-                "start_sec": max(0.0, min(float(interval["start_sec"]), updated.duration_sec)),
-                "end_sec": max(0.0, min(float(interval["end_sec"]), updated.duration_sec)),
+                "start_sec": max(
+                    0.0, min(float(interval["start_sec"]), updated.duration_sec)
+                ),
+                "end_sec": max(
+                    0.0, min(float(interval["end_sec"]), updated.duration_sec)
+                ),
             }
             for interval in original_intervals
         )
@@ -740,7 +823,9 @@ def _window_start_for_interval(source: Source, interval: dict[str, float]) -> fl
     if source.duration_sec <= WINDOW_SECONDS:
         return 0.0
     center = (interval["start_sec"] + interval["end_sec"]) / 2.0
-    return max(0.0, min(center - WINDOW_SECONDS / 2.0, source.duration_sec - WINDOW_SECONDS))
+    return max(
+        0.0, min(center - WINDOW_SECONDS / 2.0, source.duration_sec - WINDOW_SECONDS)
+    )
 
 
 def _make_window(source: Source, start: float, window_type: str, index: int) -> Window:
@@ -761,7 +846,10 @@ def _make_window(source: Source, start: float, window_type: str, index: int) -> 
 
 def _is_clean_window(source: Source, start: float) -> bool:
     end = start + WINDOW_SECONDS
-    return not any(intervals_overlap(start, end, interval, NEGATIVE_GUARD_SECONDS) for interval in source.intervals)
+    return not any(
+        intervals_overlap(start, end, interval, NEGATIVE_GUARD_SECONDS)
+        for interval in source.intervals
+    )
 
 
 def build_real_windows(sources: list[Source]) -> list[Window]:
@@ -777,21 +865,30 @@ def build_real_windows(sources: list[Source]) -> list[Window]:
             if source.duration_sec <= WINDOW_SECONDS:
                 starts = [0.0]
             else:
-                starts = list(np.arange(0.0, source.duration_sec - WINDOW_SECONDS + 1e-6, WINDOW_SECONDS))
+                starts = list(
+                    np.arange(
+                        0.0, source.duration_sec - WINDOW_SECONDS + 1e-6, WINDOW_SECONDS
+                    )
+                )
             negative_index = 0
             for start in starts:
                 if _is_clean_window(source, float(start)):
-                    windows.append(_make_window(source, float(start), "real_negative", negative_index))
+                    windows.append(
+                        _make_window(
+                            source, float(start), "real_negative", negative_index
+                        )
+                    )
                     negative_index += 1
     return windows
 
 
 def build_synthetic_pools(
-    sources: list[Source], environment_paths: Optional[list[str]] = None
+    sources: list[Source], environment_paths: list[str] | None = None
 ) -> dict[str, Any]:
     """Build synthesis pools directly, without making frame labels for every source."""
     train_sources = [
-        source for source in sources
+        source
+        for source in sources
         if source.dataset == NEW_SYNTHESIS_DATASET and source.split == "train"
     ]
     base_windows = [
@@ -871,7 +968,11 @@ def split_nonsilent_segments(
             merged[-1][1] = end
         else:
             merged.append([start, end])
-    return [(start, end) for start, end in merged if end - start >= int(MIN_LAUGHTER_SECONDS * SR)]
+    return [
+        (start, end)
+        for start, end in merged
+        if end - start >= int(MIN_LAUGHTER_SECONDS * SR)
+    ]
 
 
 def extract_first_laughter_episode(audio: np.ndarray) -> np.ndarray:
@@ -884,7 +985,9 @@ def extract_first_laughter_episode(audio: np.ndarray) -> np.ndarray:
     return np.asarray(audio[start:end], dtype=np.float32)
 
 
-def _low_pass_filter(audio: np.ndarray, cutoff_hz: float, rng: np.random.Generator) -> np.ndarray:
+def _low_pass_filter(
+    audio: np.ndarray, cutoff_hz: float, rng: np.random.Generator
+) -> np.ndarray:
     if len(audio) < 32:
         return audio
     cutoff_hz = float(np.clip(cutoff_hz, 100.0, SR / 2.0 - 100.0))
@@ -892,7 +995,7 @@ def _low_pass_filter(audio: np.ndarray, cutoff_hz: float, rng: np.random.Generat
         b, a = butter(5, cutoff_hz / (0.5 * SR), btype="low")
         padlen = min(len(audio) - 1, 3 * max(len(a), len(b)))
         return filtfilt(b, a, audio, padlen=padlen).astype(np.float32)
-    except Exception:
+    except (ValueError, np.linalg.LinAlgError):
         return audio
 
 
@@ -902,27 +1005,31 @@ def _pedalboard_effect(audio: np.ndarray, effect: Any) -> np.ndarray:
     try:
         output = pedalboard.Pedalboard([effect])(audio.astype(np.float32), SR)
         return np.asarray(output, dtype=np.float32)
-    except Exception:
+    except (RuntimeError, ValueError):
         return audio
 
 
 def _change_speed(audio: np.ndarray, speed: float) -> np.ndarray:
     if len(audio) < 2 or abs(speed - 1.0) < 1e-3:
         return audio
-    new_length = max(2, int(round(len(audio) / speed)))
+    new_length = max(2, round(len(audio) / speed))
     old_x = np.linspace(0.0, 1.0, len(audio), endpoint=False)
     new_x = np.linspace(0.0, 1.0, new_length, endpoint=False)
     return np.interp(new_x, old_x, audio).astype(np.float32)
 
 
-def augment_laughter_clip(audio: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, list[str]]:
+def augment_laughter_clip(
+    audio: np.ndarray, rng: np.random.Generator
+) -> tuple[np.ndarray, list[str]]:
     """Apply the paper's probabilistic laughter loudness/pitch/speed/effect changes."""
     audio = np.asarray(audio, dtype=np.float32).copy()
     applied: list[str] = []
     audio *= float(rng.uniform(0.3, 1.2))
     applied.append("random_loudness")
     if pedalboard is not None and rng.random() < 0.5:
-        audio = _pedalboard_effect(audio, pedalboard.PitchShift(float(rng.uniform(-10.0, 10.0))))
+        audio = _pedalboard_effect(
+            audio, pedalboard.PitchShift(float(rng.uniform(-10.0, 10.0)))
+        )
         applied.append("pitch_shift")
     if rng.random() < 0.5:
         audio = _change_speed(audio, float(np.clip(rng.normal(1.0, 0.3), 0.75, 2.0)))
@@ -963,7 +1070,9 @@ def augment_laughter_clip(audio: np.ndarray, rng: np.random.Generator) -> tuple[
 
 
 def _environment_paths(environment_paths: list[str], dataset: str) -> list[str]:
-    return [path for path in environment_paths if _environment_dataset_name(path) == dataset]
+    return [
+        path for path in environment_paths if _environment_dataset_name(path) == dataset
+    ]
 
 
 def _load_environment_clip(path: str, max_seconds: float) -> np.ndarray:
@@ -978,7 +1087,9 @@ def _change_pitch_and_speed_environment(
     audio = np.asarray(audio, dtype=np.float32).copy()
     applied: list[str] = []
     if pedalboard is not None and rng.random() < 0.5:
-        audio = _pedalboard_effect(audio, pedalboard.PitchShift(float(rng.uniform(-10.0, 10.0))))
+        audio = _pedalboard_effect(
+            audio, pedalboard.PitchShift(float(rng.uniform(-10.0, 10.0)))
+        )
         applied.append("pitch_shift")
     if rng.random() < 0.5:
         audio = _change_speed(audio, float(np.clip(rng.normal(1.0, 0.3), 0.75, 2.0)))
@@ -1115,7 +1226,10 @@ def _add_sound_to_no_laughter_part(
         if start_idx is None:
             continue
         end_idx = index
-        if end_idx - start_idx > min_gap and rng.random() < OMINE_NO_LAUGHTER_SOUND_PROB:
+        if (
+            end_idx - start_idx > min_gap
+            and rng.random() < OMINE_NO_LAUGHTER_SOUND_PROB
+        ):
             margin = int(rng.integers(min_gap, end_idx - start_idx + 1))
             max_start = end_idx - margin
             insertion = int(rng.integers(start_idx, max_start + 1))
@@ -1159,7 +1273,7 @@ def augment_base_audio(
     rng: np.random.Generator,
     environment_paths: list[str],
     stage: str,
-    labels: Optional[np.ndarray] = None,
+    labels: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Apply the Omine/Data.py base-audio procedure around laughter insertion.
 
@@ -1174,7 +1288,9 @@ def augment_base_audio(
     # separate IRMAS testing recordings for the full-music branch. This
     # project currently has only IRMAS-TrainingData, so all IRMAS files are
     # the fallback for the full branch.
-    irmas_short_paths = [path for path in irmas_paths if Path(path).parent.name.lower() == "voi"]
+    irmas_short_paths = [
+        path for path in irmas_paths if Path(path).parent.name.lower() == "voi"
+    ]
     if not irmas_short_paths:
         irmas_short_paths = irmas_paths
     esc_paths = _environment_paths(environment_paths, "ESC-50")
@@ -1240,10 +1356,16 @@ class SyntheticSampler:
         self.rng = np.random.default_rng(seed)
         self.environment_paths = list(pool.get("environment_sources", []))
 
-    def _choose_laughter(self, apply_augmentation: bool = True) -> tuple[np.ndarray, dict[str, Any]]:
-        source = self.pool["laughter_sources"][int(self.rng.integers(len(self.pool["laughter_sources"])))]
+    def _choose_laughter(
+        self, apply_augmentation: bool = True
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        source = self.pool["laughter_sources"][
+            int(self.rng.integers(len(self.pool["laughter_sources"])))
+        ]
         interval = source["intervals"][int(self.rng.integers(len(source["intervals"])))]
-        audio = load_interval_audio(source["audio_path"], interval["start_sec"], interval["end_sec"])
+        audio = load_interval_audio(
+            source["audio_path"], interval["start_sec"], interval["end_sec"]
+        )
         audio = extract_first_laughter_episode(audio)
         if len(audio) < int(MIN_LAUGHTER_SECONDS * SR):
             return np.zeros(0, dtype=np.float32), {
@@ -1266,7 +1388,7 @@ class SyntheticSampler:
         count = int(self.rng.integers(5, 31))
         used = 0
         for _ in range(count):
-            laugh, info = self._choose_laughter(apply_augmentation=False)
+            laugh, _ = self._choose_laughter(apply_augmentation=False)
             if len(laugh) < int(MIN_LAUGHTER_SECONDS * SR):
                 continue
             laugh, effects = augment_laughter_clip(laugh, self.rng)
@@ -1281,7 +1403,9 @@ class SyntheticSampler:
                     ),
                 )
                 effects.append("crowd_compression")
-            laugh = _low_pass_filter(laugh, float(self.rng.uniform(2000.0, 8000.0)), self.rng)
+            laugh = _low_pass_filter(
+                laugh, float(self.rng.uniform(2000.0, 8000.0)), self.rng
+            )
             effects.append("crowd_low_pass")
             start = max(0, int(self.rng.normal(SR, SR / 5.0)))
             end = min(len(crowd), start + len(laugh))
@@ -1293,7 +1417,9 @@ class SyntheticSampler:
             crowd = crowd[: int(self.rng.uniform(3.0, 6.0) * SR)]
         return crowd, {"crowd": True, "requested_samples": count, "used_samples": used}
 
-    def sample(self, positive: bool = True) -> tuple[np.ndarray, list[int], dict[str, Any]]:
+    def sample(
+        self, positive: bool = True
+    ) -> tuple[np.ndarray, list[int], dict[str, Any]]:
         if not self.pool["base_windows"]:
             raise RuntimeError(
                 "The synthetic base pool is empty. Add new synthesis backgrounds/ before sampling."
@@ -1302,7 +1428,9 @@ class SyntheticSampler:
             raise RuntimeError(
                 "The synthetic laughter pool is empty. Add new synthesis laughter/ before sampling."
             )
-        base = self.pool["base_windows"][int(self.rng.integers(len(self.pool["base_windows"]))) ]
+        base = self.pool["base_windows"][
+            int(self.rng.integers(len(self.pool["base_windows"])))
+        ]
         waveform = load_window_audio(base["audio_path"], base["start_sec"])
         waveform, base_effects_before = augment_base_audio(
             waveform, self.rng, self.environment_paths, stage="before"
@@ -1339,7 +1467,9 @@ class SyntheticSampler:
                 laugh_start = max(0, -start)
                 laugh_end = laugh_start + (visible_end - visible_start)
                 # Omine attenuates the base audio underneath the inserted laugh.
-                waveform[visible_start:visible_end] *= float(self.rng.uniform(0.01, 0.95))
+                waveform[visible_start:visible_end] *= float(
+                    self.rng.uniform(0.01, 0.95)
+                )
                 waveform[visible_start:visible_end] += laugh[laugh_start:laugh_end]
                 labels[visible_start:visible_end] = 1
                 metadata["laughter"].append(
@@ -1366,7 +1496,9 @@ class SyntheticSampler:
                         continue
                     laugh_start = max(0, -start)
                     laugh_end = laugh_start + (visible_end - visible_start)
-                    waveform[visible_start:visible_end] *= float(self.rng.uniform(0.01, 0.95))
+                    waveform[visible_start:visible_end] *= float(
+                        self.rng.uniform(0.01, 0.95)
+                    )
                     waveform[visible_start:visible_end] += laugh[laugh_start:laugh_end]
                     labels[visible_start:visible_end] = 1
                     metadata["laughter"].append(
@@ -1389,7 +1521,11 @@ class SyntheticSampler:
         if peak > 1.0:
             waveform = waveform / peak
         frame_indices = np.linspace(0, WINDOW_SAMPLES - 1, MODEL_FRAMES, dtype=int)
-        return waveform.astype(np.float32), labels[frame_indices].astype(int).tolist(), metadata
+        return (
+            waveform.astype(np.float32),
+            labels[frame_indices].astype(int).tolist(),
+            metadata,
+        )
 
 
 def save_synthetic_dataset(
@@ -1416,7 +1552,9 @@ def save_synthetic_dataset(
             "Add clips under the configured new synthesis laughter directory."
         )
     if not pool["base_windows"] and (num_positive or num_negative):
-        raise RuntimeError("Cannot save synthetic examples: the LJSpeech/background pool is empty.")
+        raise RuntimeError(
+            "Cannot save synthetic examples: the LJSpeech/background pool is empty."
+        )
 
     output_dir = Path(output_dir).resolve()
     audio_dir = output_dir / "audio"
@@ -1493,13 +1631,21 @@ def summarize(
             "positive_sources": sum(bool(source.intervals) for source in subset),
             "negative_sources": sum(not source.intervals for source in subset),
             "intervals": sum(len(source.intervals) for source in subset),
-            "splits": pd.Series([source.split for source in subset]).value_counts().to_dict(),
+            "splits": pd.Series([source.split for source in subset])
+            .value_counts()
+            .to_dict(),
         }
     window_summary = {
         "total": len(windows),
-        "by_dataset": pd.Series([window.dataset for window in windows]).value_counts().to_dict(),
-        "by_split": pd.Series([window.split for window in windows]).value_counts().to_dict(),
-        "by_type": pd.Series([window.window_type for window in windows]).value_counts().to_dict(),
+        "by_dataset": pd.Series([window.dataset for window in windows])
+        .value_counts()
+        .to_dict(),
+        "by_split": pd.Series([window.split for window in windows])
+        .value_counts()
+        .to_dict(),
+        "by_type": pd.Series([window.window_type for window in windows])
+        .value_counts()
+        .to_dict(),
     }
     synthetic_summary = {
         "sources": len(synthetic_sources),
@@ -1526,8 +1672,12 @@ def summarize(
             "invalid_sources": duration_report["invalid_sources"],
             "mismatch_count": duration_report["mismatch_count"],
             "mismatch_count_by_dataset": duration_report["mismatch_count_by_dataset"],
-            "excluded_sources": duration_report.get("exclusion", {}).get("excluded_sources", 0),
-            "excluded_by_dataset": duration_report.get("exclusion", {}).get("excluded_by_dataset", {}),
+            "excluded_sources": duration_report.get("exclusion", {}).get(
+                "excluded_sources", 0
+            ),
+            "excluded_by_dataset": duration_report.get("exclusion", {}).get(
+                "excluded_by_dataset", {}
+            ),
             "tolerance_sec": duration_report["tolerance_sec"],
             "by_dataset": duration_report["by_dataset"],
         },
@@ -1555,7 +1705,11 @@ def prepare_all(
     random.seed(SEED)
     np.random.seed(SEED)
 
-    sources = load_ami_sources(root) + load_audioset_sources(root) + load_yousmile_sources(root)
+    sources = (
+        load_ami_sources(root)
+        + load_audioset_sources(root)
+        + load_yousmile_sources(root)
+    )
     duration_report = validate_label_durations(sources)
     if strict_label_duration and duration_report["invalid_sources"]:
         raise ValueError(
@@ -1574,29 +1728,43 @@ def prepare_all(
             root / "NewSynthesisData",
             root / "new_synthesis_data",
         ]
-        new_synthesis_root = next((candidate for candidate in candidates if candidate.exists()), None)
+        new_synthesis_root = next(
+            (candidate for candidate in candidates if candidate.exists()), None
+        )
     if new_synthesis_laughter_root is None:
         candidates = [
             root / "Environment_and_Laughter_Data" / "laughter",
             root / "NewSynthesisData" / "laughter",
         ]
-        new_synthesis_laughter_root = next((candidate for candidate in candidates if candidate.exists()), None)
+        new_synthesis_laughter_root = next(
+            (candidate for candidate in candidates if candidate.exists()), None
+        )
     if environment_root is None:
         candidates = [
             root / "Environment_and_Laughter_Data" / "environment noise",
             root / "NewSynthesisData" / "environment noise",
         ]
-        environment_root = next((candidate for candidate in candidates if candidate.exists()), None)
-    environment_paths, environment_summary = load_environment_audio_paths(environment_root)
+        environment_root = next(
+            (candidate for candidate in candidates if candidate.exists()), None
+        )
+    environment_paths, environment_summary = load_environment_audio_paths(
+        environment_root
+    )
     synthetic_sources = load_new_synthesis_sources(
         new_synthesis_root,
         laughter_root=new_synthesis_laughter_root,
     )
-    pools = build_synthetic_pools(synthetic_sources, environment_paths=environment_paths)
+    pools = build_synthetic_pools(
+        synthetic_sources, environment_paths=environment_paths
+    )
     pools["environment_summary"] = environment_summary
 
-    write_jsonl(output / "source_manifest.jsonl", (asdict(source) for source in sources))
-    write_jsonl(output / "real_window_manifest.jsonl", (asdict(window) for window in windows))
+    write_jsonl(
+        output / "source_manifest.jsonl", (asdict(source) for source in sources)
+    )
+    write_jsonl(
+        output / "real_window_manifest.jsonl", (asdict(window) for window in windows)
+    )
     for split in ("train", "validation", "test"):
         write_jsonl(
             output / f"source_manifest_{split}.jsonl",
@@ -1606,7 +1774,10 @@ def prepare_all(
             output / f"real_window_manifest_{split}.jsonl",
             (asdict(window) for window in windows if window.split == split),
         )
-    write_jsonl(output / "synthetic_source_manifest.jsonl", (asdict(source) for source in synthetic_sources))
+    write_jsonl(
+        output / "synthetic_source_manifest.jsonl",
+        (asdict(source) for source in synthetic_sources),
+    )
     write_jsonl(
         output / "synthetic_base_window_manifest.jsonl",
         pools["base_windows"],

@@ -902,8 +902,12 @@ spec.loader.exec_module(prep)
 artifacts = prep.prepare_all(
     project_root,
     new_synthesis_root=project_root / "LJSpeech-1.1",
-    new_synthesis_laughter_root=project_root / "Environment_and_Laughter_Data" / "laughter",
-    environment_root=project_root / "Environment_and_Laughter_Data" / "environment noise",
+    new_synthesis_laughter_root=project_root
+    / "Environment_and_Laughter_Data"
+    / "laughter",
+    environment_root=project_root
+    / "Environment_and_Laughter_Data"
+    / "environment noise",
 )
 
 result = prep.save_synthetic_dataset(
