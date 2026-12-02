@@ -1,15 +1,21 @@
 """Fine-tune a Wav2Vec2 frame classifier for laughter segmentation."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 import torch
-from torch.nn.functional import cross_entropy
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support
+from torch.nn.functional import binary_cross_entropy_with_logits
 from torch.utils.data import ConcatDataset
 from transformers import (
+    EvalPrediction,
     HfArgumentParser,
     Trainer,
     TrainingArguments,
+    Wav2Vec2Config,
     Wav2Vec2FeatureExtractor,
     Wav2Vec2ForAudioFrameClassification,
     set_seed,
@@ -17,13 +23,27 @@ from transformers import (
 
 from src.laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
 
-MODEL_ID = "jonatasgrosman/wav2vec2-large-xlsr-53-english"
-MODEL_REVISION = "569a6236e92bd5f7652a0420bfe9bb94c5664080"
-FRAME_CLASSES = {0: "non_laughter", 1: "laughter"}
+MODEL_ID = "omine-me/LaughterSegmentation"
+MODEL_REVISION = "cb10e3920766372f06bbd9657724f24dc39fa3e4"
+BACKBONE_ID = "jonatasgrosman/wav2vec2-large-xlsr-53-english"
+BACKBONE_REVISION = "569a6236e92bd5f7652a0420bfe9bb94c5664080"
+
+
+def load_laughter_model(
+    checkpoint: str | Path, config: Wav2Vec2Config
+) -> Wav2Vec2ForAudioFrameClassification:
+    """Restore the published encoder and one-score laughter head."""
+    model = Wav2Vec2ForAudioFrameClassification(config)
+    state = {
+        name.removeprefix("audio_model."): tensor
+        for name, tensor in load_file(checkpoint).items()
+    }
+    model.load_state_dict(state, strict=True)
+    return model
 
 
 class LaughterTrainer(Trainer):
-    """Train on binary frame labels and ignore frames that touch padding."""
+    """Apply the release's binary cross-entropy and Dice loss to real frames."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -42,11 +62,34 @@ class LaughterTrainer(Trainer):
             attention_mask=inputs["attention_mask"],
             return_dict=True,
         )
-        logits = outputs.logits
-        loss = cross_entropy(
-            logits.flatten(0, 1), inputs["labels"].flatten(), ignore_index=IGNORE_INDEX
-        )
+        logits = outputs.logits.squeeze(-1).float()
+        labels = inputs["labels"]
+        valid = labels != IGNORE_INDEX
+        targets = labels.masked_fill(~valid, 0).float()
+
+        bce = binary_cross_entropy_with_logits(logits[valid], targets[valid])
+        scores = logits.sigmoid().masked_fill(~valid, 0)
+        overlap = (scores * targets).sum(dim=-1)
+        dice = 2 * overlap / (scores.sum(dim=-1) + targets.sum(dim=-1) + 1e-5)
+        loss = bce + (1 - dice.mean())
         return (loss, outputs) if return_outputs else loss
+
+
+def window_detection_metrics(prediction: EvalPrediction) -> dict[str, float]:
+    """Score detection of any laughter within each window."""
+    labels = prediction.label_ids
+    logits = prediction.predictions.squeeze(-1)
+    predicted = ((logits >= 0) & (labels != IGNORE_INDEX)).any(axis=1)
+    expected = (labels == 1).any(axis=1)
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        expected, predicted, average="binary", zero_division=0
+    )
+    return {
+        "accuracy": float(accuracy_score(expected, predicted)),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1": float(f1),
+    }
 
 
 @dataclass
@@ -67,32 +110,95 @@ def train(config: TrainingArguments, manifests: ManifestArguments) -> None:
 
     # The dataset exposes raw audio and intervals for the collator to transform.
     config.remove_unused_columns = False
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
     set_seed(config.seed)
     feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(
-        MODEL_ID, revision=MODEL_REVISION
+        BACKBONE_ID, revision=BACKBONE_REVISION
     )
-    model = Wav2Vec2ForAudioFrameClassification.from_pretrained(
-        MODEL_ID,
-        revision=MODEL_REVISION,
-        id2label=FRAME_CLASSES,
-        label2id={name: index for index, name in FRAME_CLASSES.items()},
-        use_safetensors=True,
+    model_config = Wav2Vec2Config.from_pretrained(
+        BACKBONE_ID,
+        revision=BACKBONE_REVISION,
+        id2label={0: "laughter"},
+        label2id={"laughter": 0},
     )
+    checkpoint = hf_hub_download(MODEL_ID, "model.safetensors", revision=MODEL_REVISION)
+    model = load_laughter_model(checkpoint, model_config)
     trainer = LaughterTrainer(
         model=model,
         args=config,
         data_collator=LaughterDataCollator(feature_extractor, model.config),
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
+        compute_metrics=window_detection_metrics,
     )
-    trainer.train(resume_from_checkpoint=config.resume_from_checkpoint)
+    result = trainer.train(resume_from_checkpoint=config.resume_from_checkpoint)
     trainer.save_model()
+    trainer.save_metrics("train", result.metrics)
+    trainer.save_state()
     if config.should_save:
         feature_extractor.save_pretrained(config.output_dir)
+    if config.do_eval:
+        trainer.save_metrics("eval", trainer.evaluate())
+
+
+@dataclass
+class LaughterTrainingArguments(TrainingArguments):
+    output_dir: str = field(
+        default_factory=lambda: datetime.now().strftime("output/%Y-%m-%d_%H-%M-%S")
+    )
+
+    def __post_init__(self) -> None:
+        if self.fp16 is None:
+            self.fp16 = torch.cuda.is_available() and not (
+                self.use_cpu or self.bf16 or getattr(self, "no_cuda", False)
+            )
+        super().__post_init__()
+
+
+def parse_training_args(
+    args: list[str] | None = None,
+) -> tuple[ManifestArguments, TrainingArguments]:
+    parser = HfArgumentParser((ManifestArguments, LaughterTrainingArguments))
+    eval_arg = (
+        "eval_strategy"
+        if hasattr(TrainingArguments, "eval_strategy")
+        else "evaluation_strategy"
+    )
+    parser.set_defaults(
+        do_train=True,
+        learning_rate=5e-6,
+        optim="adamw_torch",
+        adam_epsilon=1e-6,
+        weight_decay=0.0,
+        lr_scheduler_type="linear",
+        warmup_steps=0,
+        num_train_epochs=5.0,
+        max_steps=2500,
+        per_device_train_batch_size=5,
+        per_device_eval_batch_size=5,
+        gradient_accumulation_steps=1,
+        dataloader_drop_last=True,
+        ignore_data_skip=True,
+        fp16=None,
+        seed=42,
+        log_level="debug",
+        disable_tqdm=False,
+        logging_steps=100,
+        eval_steps=250,
+        save_strategy="steps",
+        save_steps=250,
+        save_total_limit=1,
+        metric_for_best_model="f1",
+        report_to="none",
+        **{eval_arg: "steps"},
+    )
+    manifests, config = parser.parse_args_into_dataclasses(args)
+    if config.do_eval and manifests.validation_manifest is None:
+        parser.error("--validation_manifest is required when evaluation is enabled")
+    return manifests, config
 
 
 if __name__ == "__main__":
-    manifest_args, training_args = HfArgumentParser(
-        (ManifestArguments, TrainingArguments)
-    ).parse_args_into_dataclasses()
+    manifest_args, training_args = parse_training_args()
     train(training_args, manifest_args)

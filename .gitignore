@@ -10,6 +10,7 @@ LJSpeech-1.1/
 NewSynthesisData/
 conversational-speech-dataset/
 artifacts/
+/output/
 tmp/
 
 # Dataset archives
@@ -37,3 +38,5 @@ NewSynteticLaughter/**
 data/
 .ruff_cache/
 uv.lock
+.env
+.codex/

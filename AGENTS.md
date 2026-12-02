@@ -1,5 +1,5 @@
 # Project Summary
-This is an experiment for Speech Signal experiment.
+This is an experiment for Speech Signal experiment. The goal of this experiment is to fine tune the model for doing laughter segmentation.
 
 - Never commit secrets or local environment files.
 

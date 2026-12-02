@@ -6,7 +6,9 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 import torch
+from safetensors.torch import save_file
 from transformers import (
+    EvalPrediction,
     TrainingArguments,
     Wav2Vec2Config,
     Wav2Vec2FeatureExtractor,
@@ -14,12 +16,13 @@ from transformers import (
 )
 
 from src.laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
-from src.train import LaughterTrainer
+from src.train import LaughterTrainer, load_laughter_model, window_detection_metrics
 
 
 class LaughterTrainingTest(unittest.TestCase):
     def test_trainer_step_with_real_and_synthetic_windows(self):
         config = Wav2Vec2Config(
+            num_labels=1,
             hidden_size=8,
             num_hidden_layers=1,
             num_attention_heads=2,
@@ -30,10 +33,26 @@ class LaughterTrainingTest(unittest.TestCase):
             feat_extract_norm="layer",
             mask_time_prob=0.0,
         )
-        model = Wav2Vec2ForAudioFrameClassification(config)
+        source_model = Wav2Vec2ForAudioFrameClassification(config)
+        torch.nn.init.constant_(source_model.classifier.bias, 0.75)
         collate = LaughterDataCollator(Wav2Vec2FeatureExtractor(), config)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            checkpoint = root / "model.safetensors"
+            save_file(
+                {
+                    f"audio_model.{name}": tensor
+                    for name, tensor in source_model.state_dict().items()
+                },
+                checkpoint,
+            )
+            model = load_laughter_model(checkpoint, config)
+            torch.testing.assert_close(
+                model.classifier.weight, source_model.classifier.weight
+            )
+            torch.testing.assert_close(
+                model.classifier.bias, source_model.classifier.bias
+            )
             (root / "audio").mkdir()
             # The real window starts one second into a 1.1-second recording.
             sf.write(root / "real.wav", np.zeros(17_600, dtype=np.float32), 16_000)
@@ -48,12 +67,12 @@ class LaughterTrainingTest(unittest.TestCase):
                     "split": "train",
                     "audio_path": "real.wav",
                     "start_sec": 1.0,
-                    "label_intervals": [{"start_sec": 0.01, "end_sec": 0.02}],
+                    "label_intervals": [{"start_sec": 0.0, "end_sec": 0.01}],
                 },
                 {
                     "split": "train",
                     "audio_path": "D:/previous_export/audio/synthetic.wav",
-                    "metadata": {"laughter": [{"start_sec": 6.97, "end_sec": 6.98}]},
+                    "metadata": {"laughter": [{"start_sec": 6.99, "end_sec": 7.0}]},
                 },
             ]
             manifest.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
@@ -76,6 +95,7 @@ class LaughterTrainingTest(unittest.TestCase):
                 data_collator=collate,
                 train_dataset=dataset,
                 eval_dataset=dataset,
+                compute_metrics=window_detection_metrics,
             )
             batch = collate([dataset[0], dataset[1]])
             self.assertEqual(tuple(batch["labels"].shape), (2, 349))
@@ -87,9 +107,39 @@ class LaughterTrainingTest(unittest.TestCase):
 
             loss, outputs = trainer.compute_loss(model, batch, return_outputs=True)
             valid = batch["labels"] != IGNORE_INDEX
-            expected = torch.nn.functional.cross_entropy(
-                outputs.logits[valid], batch["labels"][valid]
+            logits = outputs.logits.squeeze(-1)
+            self.assertEqual(tuple(outputs.logits.shape), (2, 349, 1))
+            expected_bce = torch.nn.functional.binary_cross_entropy_with_logits(
+                logits[valid], batch["labels"][valid].float()
             )
+            dice_scores = []
+            for row_logits, row_labels, row_mask in zip(
+                logits, batch["labels"], valid, strict=True
+            ):
+                probs = row_logits[row_mask].sigmoid()
+                targets = row_labels[row_mask].float()
+                dice_scores.append(
+                    2
+                    * probs[targets.bool()].sum()
+                    / (probs.sum() + targets.sum() + 1e-5)
+                )
+            expected = expected_bce + (1 - torch.stack(dice_scores).mean())
             torch.testing.assert_close(loss, expected)
             self.assertEqual(trainer.train().global_step, 1)
-            self.assertTrue(np.isfinite(trainer.evaluate()["eval_loss"]))
+            metrics = trainer.evaluate()
+            self.assertTrue(np.isfinite(metrics["eval_loss"]))
+            self.assertTrue(0 <= metrics["eval_f1"] <= 1)
+
+
+def test_window_detection_metrics_exclude_padding() -> None:
+    prediction = EvalPrediction(
+        predictions=np.array([[-1, 9], [0, -1], [-1, -1], [1, -1]])[..., None],
+        label_ids=np.array([[0, IGNORE_INDEX], [1, 0], [1, 0], [0, 0]]),
+    )
+
+    assert window_detection_metrics(prediction) == {
+        "accuracy": 0.5,
+        "precision": 0.5,
+        "recall": 0.5,
+        "f1": 0.5,
+    }
