@@ -84,7 +84,7 @@ $synthetic = "data/NewSynteticLaughter/synthetic_manifest.jsonl"
 $val = "artifacts/data_preparation/real_window_manifest_validation.jsonl"
 $common = @("--validation_manifest", $val, "--seed", "42", "--max_steps", "2500",
             "--train_last_n_layers", "4", "--ignore_data_skip", "false",
-            "--save_total_limit", "2", "--load_best_model_at_end", "true")
+            "--save_total_limit", "2")
 ```
 
 Pass the real training manifest to use real audio.
@@ -115,9 +115,11 @@ The option `--validation_manifest` accepts one manifest.
 - The default run directory is `output/<timestamp>`.
 
 The commands keep the last checkpoint and the checkpoint with the best
-validation F1. At the end of a run, the Trainer saves the model with the
-best validation F1 in the run directory. The run directory also contains
+validation F1. With the default settings, the Trainer saves the model with
+the best validation F1 in the run directory. The run directory also contains
 the audio feature extractor.
+
+To save the model from the final step, add `--load_best_model_at_end false`.
 
 To resume a run, use the same manifests and layer count.
 Add `--resume_from_checkpoint` and the checkpoint path to the command.
@@ -154,5 +156,4 @@ window. Frame-level F1 compares each valid frame prediction with its label.
 ## Run without validation
 
 1. Remove `--validation_manifest` and its value from `$common`.
-2. Remove `--load_best_model_at_end` and its value from `$common`.
-3. Add `--eval_strategy no` to the command.
+2. Add `--eval_strategy no` to the command.

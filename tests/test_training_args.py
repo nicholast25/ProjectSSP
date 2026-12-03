@@ -26,6 +26,7 @@ def test_training_cli_defaults():
     assert config.do_eval
     assert config.eval_steps == config.save_steps == 250
     assert config.save_strategy == "steps"
+    assert config.load_best_model_at_end is True
     assert config.dataloader_drop_last is True
     assert config.metric_for_best_model == "f1"
     assert config.ignore_data_skip is True
@@ -67,6 +68,25 @@ def test_cli_flags_override_training_defaults():
     assert config.max_steps == 1
     assert config.train_last_n_layers == 4
     assert config.do_eval is False
+    assert config.load_best_model_at_end is False
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected"),
+    [
+        (["--load_best_model_at_end", "false"], False),
+        (["--load_best_model_at_end"], True),
+        (["--save_strategy", "no"], False),
+        (["--save_steps", "500"], False),
+        (["--save_strategy", "best"], True),
+    ],
+)
+def test_best_checkpoint_default_respects_save_settings(extra_args, expected):
+    _, config = parse_training_args(
+        ["--train_manifest", "train.jsonl", "--validation_manifest", "val.jsonl"]
+        + extra_args
+    )
+    assert config.load_best_model_at_end is expected
 
 
 def test_default_evaluation_requires_a_validation_manifest(capsys):

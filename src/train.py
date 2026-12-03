@@ -190,6 +190,17 @@ class LaughterTrainingArguments(TrainingArguments):
     )
 
     def __post_init__(self) -> None:
+        if self.load_best_model_at_end is None:
+            eval_strategy = getattr(
+                self, "eval_strategy", getattr(self, "evaluation_strategy", "no")
+            )
+            saves_each_eval = self.save_strategy == eval_strategy
+            if eval_strategy == "steps":
+                eval_steps = self.eval_steps or self.logging_steps
+                saves_each_eval = saves_each_eval and self.save_steps == eval_steps
+            self.load_best_model_at_end = eval_strategy != "no" and (
+                self.save_strategy == "best" or saves_each_eval
+            )
         if self.fp16 is None:
             self.fp16 = torch.cuda.is_available() and not (
                 self.use_cpu or self.bf16 or getattr(self, "no_cuda", False)
@@ -238,6 +249,7 @@ def parse_training_args(
         save_strategy="steps",
         save_steps=250,
         save_total_limit=1,
+        load_best_model_at_end=None,
         metric_for_best_model="f1",
         report_to="none",
         **{eval_arg: "steps"},
