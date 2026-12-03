@@ -126,14 +126,30 @@ that it processed before the checkpoint.
 
 ## Compare the results
 
-1. Use `artifacts/data_preparation/real_window_manifest_test.jsonl` as the test manifest for each model.
-2. Use the same evaluation settings for each model.
-3. Calculate frame-level F1 for each model.
-4. Give the YouSmile results in a different part of the test report.
+From the project root, run the evaluator on each saved model.
 
-The Trainer gives window-level F1 for validation. This score measures the
-detection of laughter in each window. Frame-level F1 compares the
-prediction for each frame with its label.
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+& $python -m src.evaluate --model_dir output/real-only-last4
+& $python -m src.evaluate --model_dir output/real-plus-synthetic-last4
+```
+
+The evaluator uses `artifacts/data_preparation/real_window_manifest_test.jsonl`
+by default and saves `test_results.json` in each model directory. The report
+gives overall scores and scores for AMI, AudioSet-Gillick, and YouSmile.
+
+The default laughter probability threshold is `0.5`. The Trainer saves
+validation scores in `eval_results.json`.
+
+Use the same test manifest and threshold for both models. To use a different
+threshold, add `--threshold` and its value. If a test report exists, use
+`--output` with a new path.
+
+Compare `results.overall.frame_level.f1` for both models. Report
+`results.YouSmile.frame_level.f1` separately.
+
+Window-level F1 measures whether the model detects any laughter in each
+window. Frame-level F1 compares each valid frame prediction with its label.
 
 ## Run without validation
 

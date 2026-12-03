@@ -4,7 +4,7 @@ import pytest
 import torch
 from transformers import TrainingArguments
 
-from src.train import parse_training_args
+from train import parse_training_args
 
 
 def test_training_cli_defaults():

@@ -248,6 +248,8 @@ It then selects 349 evenly spaced positions. The result matches the model output
 
 ## 10. Audio loading methods
 
+The shared audio loader is in [audio_loading.py](../src/audio_loading.py).
+
 ### `_resample_mono(audio, source_sr)`
 
 This method converts multichannel audio to mono. It also resamples audio to 16 kHz.
@@ -260,7 +262,7 @@ This method finds the `ffmpeg` executable. It raises an error if `ffmpeg` is not
 
 This method decodes a selected audio region with FFmpeg. It returns mono 16 kHz floating-point samples.
 
-### `_load_audio(path, start_sec, duration_sec)`
+### `load_audio(path, start_sec, duration_sec)`
 
 This is the main low-level audio loader.
 
@@ -892,6 +894,7 @@ import importlib.util
 import sys
 
 project_root = Path(r"D:\ANDREW_BACKUP\SSP Project")
+sys.path.insert(0, str(project_root))
 module_path = project_root / "notebooks" / "laughter_data_preparation.py"
 
 spec = importlib.util.spec_from_file_location("laughter_prep", module_path)

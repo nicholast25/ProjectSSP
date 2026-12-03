@@ -41,3 +41,4 @@ uv.lock
 .env
 .codex/
 test.ipynb
+.pytest_cache/
