@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
+from scipy.special import expit
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from torch.nn.functional import binary_cross_entropy_with_logits
 from torch.utils.data import ConcatDataset
@@ -21,12 +22,16 @@ from transformers import (
     set_seed,
 )
 
-from src.laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
+if __package__:
+    from .laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
+else:
+    from laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
 
 MODEL_ID = "omine-me/LaughterSegmentation"
 MODEL_REVISION = "cb10e3920766372f06bbd9657724f24dc39fa3e4"
 BACKBONE_ID = "jonatasgrosman/wav2vec2-large-xlsr-53-english"
 BACKBONE_REVISION = "569a6236e92bd5f7652a0420bfe9bb94c5664080"
+BCE_POS_WEIGHT = 2.0
 
 
 def load_laughter_model(
@@ -86,7 +91,7 @@ class LaughterTrainer(Trainer):
         valid = labels != IGNORE_INDEX
         targets = labels.masked_fill(~valid, 0).float()
 
-        bce = binary_cross_entropy_with_logits(logits[valid], targets[valid])
+        bce = binary_cross_entropy_with_logits(logits[valid], targets[valid], pos_weight=logits.new_tensor(BCE_POS_WEIGHT))
         scores = logits.sigmoid().masked_fill(~valid, 0)
         overlap = (scores * targets).sum(dim=-1)
         dice = 2 * overlap / (scores.sum(dim=-1) + targets.sum(dim=-1) + 1e-5)
@@ -98,7 +103,14 @@ def window_detection_metrics(prediction: EvalPrediction) -> dict[str, float]:
     """Score detection of any laughter within each window."""
     labels = prediction.label_ids
     logits = prediction.predictions.squeeze(-1)
-    predicted = ((logits >= 0) & (labels != IGNORE_INDEX)).any(axis=1)
+    # predicted = ((logits >= 0) & (labels != IGNORE_INDEX)).any(axis=1)
+    threshold = 0.7
+    probs = expit(logits)
+
+    predicted = (
+        (probs >= threshold) & (labels != IGNORE_INDEX)
+    ).any(axis=1)
+    
     expected = (labels == 1).any(axis=1)
     precision, recall, f1, _ = precision_recall_fscore_support(
         expected, predicted, average="binary", zero_division=0

@@ -9,12 +9,10 @@ import torch
 from torch.utils.data import Dataset
 from transformers import Wav2Vec2Config, Wav2Vec2FeatureExtractor
 
-from notebooks.laughter_data_preparation import (
-    SR,
-    WINDOW_SAMPLES,
-    WINDOW_SECONDS,
-    load_interval_audio,
-)
+if __package__:
+    from .audio_loading import SR, WINDOW_SAMPLES, WINDOW_SECONDS, load_interval_audio
+else:
+    from audio_loading import SR, WINDOW_SAMPLES, WINDOW_SECONDS, load_interval_audio
 
 IGNORE_INDEX = -100
 
