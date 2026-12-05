@@ -31,7 +31,7 @@ MODEL_ID = "omine-me/LaughterSegmentation"
 MODEL_REVISION = "cb10e3920766372f06bbd9657724f24dc39fa3e4"
 BACKBONE_ID = "jonatasgrosman/wav2vec2-large-xlsr-53-english"
 BACKBONE_REVISION = "569a6236e92bd5f7652a0420bfe9bb94c5664080"
-BCE_POS_WEIGHT = 2.0
+BCE_POS_WEIGHT = 1.0
 
 
 def load_laughter_model(
