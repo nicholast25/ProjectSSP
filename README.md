@@ -132,13 +132,21 @@ From the project root, run the evaluator on each saved model.
 
 ```powershell
 $python = ".\.venv\Scripts\python.exe"
-& $python -m src.evaluate --model_dir output/real-only-last4
-& $python -m src.evaluate --model_dir output/real-plus-synthetic-last4
+$test = "artifacts/data_preparation/real_window_manifest_test.jsonl"
+& $python -m src.evaluate --model_dir output/real-only-last4 --test_manifest $test
+& $python -m src.evaluate --model_dir output/real-plus-synthetic-last4 --test_manifest $test
 ```
 
-The evaluator uses `artifacts/data_preparation/real_window_manifest_test.jsonl`
-by default and saves `test_results.json` in each model directory. The report
-gives overall scores and scores for AMI, AudioSet-Gillick, and YouSmile.
+The evaluator requires `--test_manifest`. Pass the test manifest for the split
+used by the run. For the balanced 80/10/10 split, use
+`artifacts/data_preparation/balanced_80_10_10/real_window_manifest_test.jsonl`.
+To score the balanced run on all three corpora, pass
+`artifacts/data_preparation/balanced_80_10_10/real_window_manifest_test_with_yousmile.jsonl`.
+This manifest adds every distinct YouSmile window to the balanced test set.
+YouSmile appears only in the test split.
+
+The evaluator saves `test_results.json` in the model directory and gives overall
+scores and scores for each corpus in the test manifest.
 
 The default laughter probability threshold is `0.5`. The Trainer saves
 validation scores in `eval_results.json`.
