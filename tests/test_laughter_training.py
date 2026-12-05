@@ -157,3 +157,51 @@ def test_window_detection_metrics_exclude_padding() -> None:
         "recall": 0.5,
         "f1": 0.5,
     }
+
+
+def test_validation_reuses_prepared_batches(tmp_path, monkeypatch) -> None:
+    (tmp_path / "audio.wav").touch()
+    manifest = tmp_path / "validation.jsonl"
+    rows = [
+        {
+            "split": "validation",
+            "audio_path": "audio.wav",
+            "start_sec": float(index),
+            "label_intervals": [{"start_sec": 0.0, "end_sec": 0.01}] if index == 1 else [],
+        }
+        for index in range(3)
+    ]
+    manifest.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    decoded_starts = []
+
+    def load_audio(path: Path, start_sec: float, end_sec: float) -> np.ndarray:
+        decoded_starts.append(start_sec)
+        return np.arange(1_600, dtype=np.float32)
+
+    monkeypatch.setattr("laughter_data.load_interval_audio", load_audio)
+    validation = WindowDataset(manifest, "validation")
+    collate = LaughterDataCollator(Wav2Vec2FeatureExtractor(), Wav2Vec2Config())
+    expected = [collate([validation[0], validation[1]]), collate([validation[2]])]
+    decoded_starts.clear()
+
+    trainer = LaughterTrainer(
+        model=torch.nn.Linear(1, 1),
+        args=TrainingArguments(
+            output_dir=str(tmp_path / "run"),
+            per_device_eval_batch_size=2,
+            dataloader_pin_memory=False,
+            remove_unused_columns=False,
+            use_cpu=True,
+            report_to=[],
+        ),
+        data_collator=collate,
+        eval_dataset=validation,
+    )
+    first_pass = list(trainer.get_eval_dataloader())
+    second_pass = list(trainer.get_eval_dataloader(validation))
+    for first, second, original in zip(first_pass, second_pass, expected, strict=True):
+        torch.testing.assert_close(first, original, rtol=0, atol=0)
+        for name, tensor in first.items():
+            assert tensor.device.type == "cpu"
+            assert second[name].data_ptr() == tensor.data_ptr()
+    assert decoded_starts == [0.0, 1.0, 2.0]
