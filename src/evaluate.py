@@ -21,11 +21,6 @@ else:
     from laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
     from train import LaughterTrainer
 
-DEFAULT_TEST_MANIFEST = Path(
-    "artifacts/data_preparation/real_window_manifest_test.jsonl"
-)
-
-
 def _metrics(expected: np.ndarray, detected: np.ndarray) -> dict[str, float]:
     precision, recall, f1, _ = precision_recall_fscore_support(
         expected, detected, average="binary", zero_division=0
@@ -108,7 +103,7 @@ def main() -> None:
     parser.add_argument(
         "--model_dir", type=Path, required=True, help="Saved run directory"
     )
-    parser.add_argument("--test_manifest", type=Path, default=DEFAULT_TEST_MANIFEST)
+    parser.add_argument("--test_manifest", type=Path, required=True)
     parser.add_argument(
         "--threshold", type=float, default=0.5, help="Laughter probability cutoff"
     )

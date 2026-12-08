@@ -42,3 +42,4 @@ uv.lock
 .codex/
 test.ipynb
 .pytest_cache/
+TODO.md

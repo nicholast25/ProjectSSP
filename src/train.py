@@ -10,7 +10,7 @@ from safetensors.torch import load_file
 from scipy.special import expit
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from torch.nn.functional import binary_cross_entropy_with_logits
-from torch.utils.data import ConcatDataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 from transformers import (
     EvalPrediction,
     HfArgumentParser,
@@ -31,7 +31,7 @@ MODEL_ID = "omine-me/LaughterSegmentation"
 MODEL_REVISION = "cb10e3920766372f06bbd9657724f24dc39fa3e4"
 BACKBONE_ID = "jonatasgrosman/wav2vec2-large-xlsr-53-english"
 BACKBONE_REVISION = "569a6236e92bd5f7652a0420bfe9bb94c5664080"
-BCE_POS_WEIGHT = 2.0
+BCE_POS_WEIGHT = 1.0
 
 
 def load_laughter_model(
@@ -73,6 +73,50 @@ class LaughterTrainer(Trainer):
         super().__init__(*args, **kwargs)
         # The custom loss averages valid frames itself. Let Trainer scale accumulation.
         self.model_accepts_loss_kwargs = False
+        self._validation_loader: DataLoader | None = None
+        self._validation_loader_key: (
+            tuple[WindowDataset, LaughterDataCollator, int, bool, bool] | None
+        ) = None
+
+    def get_eval_dataloader(self, eval_dataset: str | Dataset | None = None) -> DataLoader:
+        dataset = self.eval_dataset if eval_dataset is None else eval_dataset
+        collator = self.data_collator
+        if (
+            dataset is not self.eval_dataset
+            or not isinstance(dataset, WindowDataset)
+            or not isinstance(collator, LaughterDataCollator)
+            or self.args.remove_unused_columns
+        ):
+            return super().get_eval_dataloader(eval_dataset)
+
+        batch_size = self.args.eval_batch_size
+        drop_last = self.args.dataloader_drop_last
+        pin_memory = self.args.dataloader_pin_memory
+        key = (dataset, collator, batch_size, drop_last, pin_memory)
+        if self._validation_loader is not None and self._validation_loader_key == key:
+            return self._validation_loader
+
+        batches: dict[tuple[int, ...], dict[str, torch.Tensor]] = {}
+
+        def collate_indices(indices: list[int]) -> dict[str, torch.Tensor]:
+            batch_key = tuple(indices)
+            if batch_key not in batches:
+                batches[batch_key] = collator([dataset[index] for index in indices])
+            return batches[batch_key]
+
+        # Keep the cache in the main process and prepare batches before device transfer.
+        self._validation_loader = self.accelerator.prepare(
+            DataLoader(
+                range(len(dataset)),
+                batch_size=batch_size,
+                sampler=self._get_eval_sampler(dataset),
+                collate_fn=collate_indices,
+                drop_last=drop_last,
+                pin_memory=pin_memory,
+            )
+        )
+        self._validation_loader_key = key
+        return self._validation_loader
 
     def compute_loss(
         self,
