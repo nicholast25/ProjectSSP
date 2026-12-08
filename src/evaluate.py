@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from scipy.special import logit
+from scipy.special import expit
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from transformers import (
     TrainingArguments,
@@ -16,10 +16,18 @@ from transformers import (
 
 if __package__:
     from .laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
-    from .train import LaughterTrainer
+    from .train import (
+        WINDOW_DETECTION_THRESHOLD,
+        LaughterTrainer,
+        score_window_detections,
+    )
 else:
     from laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
-    from train import LaughterTrainer
+    from train import (
+        WINDOW_DETECTION_THRESHOLD,
+        LaughterTrainer,
+        score_window_detections,
+    )
 
 def _metrics(expected: np.ndarray, detected: np.ndarray) -> dict[str, float]:
     precision, recall, f1, _ = precision_recall_fscore_support(
@@ -36,12 +44,11 @@ def _metrics(expected: np.ndarray, detected: np.ndarray) -> dict[str, float]:
 def _score(labels: np.ndarray, detected: np.ndarray) -> dict[str, object]:
     valid = labels != IGNORE_INDEX
     expected = labels == 1
-    detected = detected & valid
     return {
         "windows": len(labels),
         "valid_frames": int(valid.sum()),
         "positive_frames": int(expected.sum()),
-        "window_level": _metrics(expected.any(axis=1), detected.any(axis=1)),
+        "window_level": score_window_detections(labels, detected),
         "frame_level": _metrics(expected[valid], detected[valid]),
     }
 
@@ -83,7 +90,7 @@ def _evaluate(model_dir: Path, manifest: Path, threshold: float) -> dict[str, ob
     if not np.isfinite(logits).all():
         raise ValueError("Model returned non-finite laughter scores")
 
-    detected = logits.squeeze(-1) >= logit(threshold)
+    detected = expit(logits.squeeze(-1)) >= threshold
     results = {"overall": _score(labels, detected)}
     for name in sorted(set(corpora)):
         rows = corpora == name
@@ -105,7 +112,10 @@ def main() -> None:
     )
     parser.add_argument("--test_manifest", type=Path, required=True)
     parser.add_argument(
-        "--threshold", type=float, default=0.5, help="Laughter probability cutoff"
+        "--threshold",
+        type=float,
+        default=WINDOW_DETECTION_THRESHOLD,
+        help="Laughter probability cutoff (default: %(default)s)",
     )
     parser.add_argument(
         "--output", type=Path, help="Defaults to MODEL_DIR/test_results.json"

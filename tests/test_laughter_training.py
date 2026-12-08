@@ -146,9 +146,20 @@ class LaughterTrainingTest(unittest.TestCase):
 
 
 def test_window_detection_metrics_exclude_padding() -> None:
+    logits = np.array(
+        [
+            [2] * 11,
+            [0] + [2] * 10,
+            [2] * 9 + [0, 2],
+            [2] * 11,
+        ]
+    )
+    labels = np.zeros(logits.shape, dtype=int)
+    labels[0, 5] = IGNORE_INDEX
+    labels[1:3, 1] = 1
     prediction = EvalPrediction(
-        predictions=np.array([[-1, 9], [2, -1], [-1, -1], [1, -1]])[..., None],
-        label_ids=np.array([[0, IGNORE_INDEX], [1, 0], [1, 0], [0, 0]]),
+        predictions=logits[..., None],
+        label_ids=labels,
     )
 
     assert window_detection_metrics(prediction) == {

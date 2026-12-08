@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-import torch
 import numpy as np
+import torch
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 from scipy.special import expit
@@ -33,7 +33,8 @@ MODEL_REVISION = "cb10e3920766372f06bbd9657724f24dc39fa3e4"
 BACKBONE_ID = "jonatasgrosman/wav2vec2-large-xlsr-53-english"
 BACKBONE_REVISION = "569a6236e92bd5f7652a0420bfe9bb94c5664080"
 BCE_POS_WEIGHT = 1.0
-MIN_POS_FRAME = 10 
+MIN_POS_FRAME = 10
+WINDOW_DETECTION_THRESHOLD = 0.7
 
 
 def load_laughter_model(
@@ -146,22 +147,24 @@ class LaughterTrainer(Trainer):
 
 
 def window_detection_metrics(prediction: EvalPrediction) -> dict[str, float]:
-    """Score detection of any laughter within each window."""
-    labels = prediction.label_ids
+    """Score window detection on the validation predictions."""
     logits = prediction.predictions.squeeze(-1)
-    # predicted = ((logits >= 0) & (labels != IGNORE_INDEX)).any(axis=1)
-    threshold = 0.7
-    probs = expit(logits)
+    detected = expit(logits) >= WINDOW_DETECTION_THRESHOLD
+    return score_window_detections(prediction.label_ids, detected)
 
-    positive_frames = (
-    (probs >= threshold) & (labels != IGNORE_INDEX)
-    )
 
-    predicted = (
-        np.lib.stride_tricks.sliding_window_view(
-            positive_frames, window_shape=10, axis=1
-        ).all(axis=-1)
-    ).any(axis=1)
+def score_window_detections(
+    labels: np.ndarray, detected: np.ndarray
+) -> dict[str, float]:
+    """Score windows with a run of consecutive valid laughter predictions."""
+    positive_frames = detected & (labels != IGNORE_INDEX)
+    if positive_frames.shape[1] < MIN_POS_FRAME:
+        predicted = np.zeros(len(labels), dtype=bool)
+    else:
+        runs = np.lib.stride_tricks.sliding_window_view(
+            positive_frames, window_shape=MIN_POS_FRAME, axis=1
+        )
+        predicted = runs.all(axis=-1).any(axis=1)
     expected = (labels == 1).any(axis=1)
     precision, recall, f1, _ = precision_recall_fscore_support(
         expected, predicted, average="binary", zero_division=0
