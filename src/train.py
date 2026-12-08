@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 import torch
+import numpy as np
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 from scipy.special import expit
@@ -32,6 +33,7 @@ MODEL_REVISION = "cb10e3920766372f06bbd9657724f24dc39fa3e4"
 BACKBONE_ID = "jonatasgrosman/wav2vec2-large-xlsr-53-english"
 BACKBONE_REVISION = "569a6236e92bd5f7652a0420bfe9bb94c5664080"
 BCE_POS_WEIGHT = 1.0
+MIN_POS_FRAME = 10 
 
 
 def load_laughter_model(
@@ -151,10 +153,15 @@ def window_detection_metrics(prediction: EvalPrediction) -> dict[str, float]:
     threshold = 0.7
     probs = expit(logits)
 
+    positive_frames = (
+    (probs >= threshold) & (labels != IGNORE_INDEX)
+    )
+
     predicted = (
-        (probs >= threshold) & (labels != IGNORE_INDEX)
+        np.lib.stride_tricks.sliding_window_view(
+            positive_frames, window_shape=10, axis=1
+        ).all(axis=-1)
     ).any(axis=1)
-    
     expected = (labels == 1).any(axis=1)
     precision, recall, f1, _ = precision_recall_fscore_support(
         expected, predicted, average="binary", zero_division=0
