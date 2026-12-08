@@ -145,32 +145,32 @@ Accuracy, precision, recall, and F1 use one decision per window.
 
 ## Test dataset metrics
 
-The evaluator scores a window positive if any valid frame exceeds the selected laughter probability threshold. Window-level metrics compare that decision with whether the window contains any labeled laughter. Frame-level metrics compare valid frame predictions and labels. Padded or ignored frames are excluded.
+The evaluator scores a window positive if any valid frame exceeds the selected laughter probability threshold. Window-level metrics compare that decision with whether the window contains any labeled laughter.
 
-The table includes test results with YouSmile. The original and combined manifests contain different windows. Use the same manifest to compare model scores.
+The table gives window F1 for the full test set and for each corpus. The original and combined manifests contain different windows. Use the same manifest to compare model scores.
 
-| Run | Threshold | Overall test window F1 | Overall test frame F1 | YouSmile test window F1 | YouSmile test frame F1 | Test loss |
+| Run | Threshold | Overall window F1 | AMI window F1 | AudioSet-Gillick window F1 | YouSmile window F1 | Test loss |
 |---|---:|---:|---:|---:|---:|---:|
-| [Published Omine baseline](#published-omine-baseline) | 0.5 | 0.6103 | 0.4128 | 0.5372 | 0.2842 | — |
-| [Published Omine baseline](#published-omine-baseline) | 0.7 | 0.6101 | 0.3986 | 0.5130 | 0.2641 | — |
-| [Published Omine baseline](#published-omine-baseline) | 0.8 | 0.6127 | 0.3878 | 0.4981 | 0.2502 | — |
-| `real-last4` | 0.5 | 0.620328 | 0.429091 | 0.539855 | 0.296598 | 1.177884 |
-| `real-last4` | 0.7 | 0.630356 | 0.395855 | 0.480620 | 0.229322 | 1.359999 |
-| `last4-threshold` | 0.5 | 0.620328 | 0.429127 | 0.539855 | 0.296524 | 1.177860 |
-| `last4-threshold-bce-pos_weight` | 0.5 | 0.611644 | 0.434931 | 0.545781 | 0.327089 | 1.341865 |
-| `last4-threshold-bce-pos_weight` | 0.8 | 0.625095 | 0.383619 | 0.453280 | 0.201275 | 1.179813 |
-| `last4-threshold-bce-pos_weight` | 0.9 | 0.551426 | 0.293580 | 0.290749 | 0.101334 | 1.179813 |
-| `last4-threshold-bce-pos_weight-5epoch` | 0.5 | 0.642393 | 0.448569 | 0.578947 | 0.333515 | 1.324111 |
-| `last4-threshold-bce-pos_weight-5epoch` | 0.7 | 0.644737 | 0.420552 | 0.492308 | 0.250384 | 1.324111 |
-| `last4-threshold-bce-pos_weight-5epoch` (`test_results_best_model.json`) | 0.7 | 0.640177 | 0.416515 | 0.487427 | 0.243771 | 1.332630 |
-| `last4-threshold-bce-pos_weight-2neg-1pos` | 0.6 | 0.622423 | 0.435904 | 0.556150 | 0.310099 | 1.302898 |
-| `last4-threshold-bce-pos_weight-balanced_data` | 0.5 | 0.592000 | 0.429770 | 0.614094 | 0.372129 | 1.283360 |
-| `last4-threshold-bce-pos_weight-balanced_data` | 0.6 | 0.603706 | 0.431752 | 0.593482 | 0.339709 | 1.283360 |
-| `last4-threshold-bce-pos_weight-balanced_data-lr1e-5` | 0.6 | 0.610614 | 0.438247 | 0.605442 | 0.348210 | 1.275790 |
-| `last4-threshold0.6-balanced_data-bce_pos1.0` | 0.6 | 0.612694 | 0.409966 | 0.545126 | 0.283662 | 1.172715 |
-| `last4-threshold0.6-balanced_data-bce_pos1.0` | 0.8 | 0.613445 | 0.369477 | 0.491429 | 0.230486 | 1.172715 |
-| `last4-threshold0.6-balanced_data-bce_pos1.0-epoch8` | 0.8 | 0.613875 | 0.369032 | 0.492366 | 0.229893 | 1.172207 |
-| `last4-threshold0.7-balanced_data811-bce_pos1.0` (balanced test with YouSmile) | 0.8 | 0.695255 | 0.476947 | 0.573529 | 0.265685 | 1.092570 |
+| [Published Omine baseline](#published-omine-baseline) | 0.5 | 0.6103 | 0.5515 | 0.9179 | 0.5372 | — |
+| [Published Omine baseline](#published-omine-baseline) | 0.7 | 0.6101 | 0.5681 | 0.9167 | 0.5130 | — |
+| [Published Omine baseline](#published-omine-baseline) | 0.8 | 0.6127 | 0.5872 | 0.9084 | 0.4981 | — |
+| `real-last4` | 0.5 | 0.620328 | 0.564907 | 0.926471 | 0.539855 | 1.177884 |
+| `real-last4` | 0.7 | 0.630356 | 0.635452 | 0.912548 | 0.480620 | 1.359999 |
+| `last4-threshold` | 0.5 | 0.620328 | 0.564907 | 0.926471 | 0.539855 | 1.177860 |
+| `last4-threshold-bce-pos_weight` | 0.5 | 0.611644 | 0.543210 | 0.924188 | 0.545781 | 1.341865 |
+| `last4-threshold-bce-pos_weight` | 0.8 | 0.625095 | 0.653430 | 0.899225 | 0.453280 | 1.179813 |
+| `last4-threshold-bce-pos_weight` | 0.9 | 0.551426 | 0.652268 | 0.850000 | 0.290749 | 1.179813 |
+| `last4-threshold-bce-pos_weight-5epoch` | 0.5 | 0.642393 | 0.579330 | 0.925267 | 0.578947 | 1.324111 |
+| `last4-threshold-bce-pos_weight-5epoch` | 0.7 | 0.644737 | 0.654045 | 0.921348 | 0.492308 | 1.324111 |
+| `last4-threshold-bce-pos_weight-5epoch` (`test_results_best_model.json`) | 0.7 | 0.640177 | 0.653979 | 0.909091 | 0.487427 | 1.332630 |
+| `last4-threshold-bce-pos_weight-2neg-1pos` | 0.6 | 0.622423 | 0.556180 | 0.924731 | 0.556150 | 1.302898 |
+| `last4-threshold-bce-pos_weight-balanced_data` | 0.5 | 0.592000 | 0.468966 | 0.922535 | 0.614094 | 1.283360 |
+| `last4-threshold-bce-pos_weight-balanced_data` | 0.6 | 0.603706 | 0.498765 | 0.928571 | 0.593482 | 1.283360 |
+| `last4-threshold-bce-pos_weight-balanced_data-lr1e-5` | 0.6 | 0.610614 | 0.504950 | 0.925267 | 0.605442 | 1.275790 |
+| `last4-threshold0.6-balanced_data-bce_pos1.0` | 0.6 | 0.612694 | 0.551247 | 0.917910 | 0.545126 | 1.172715 |
+| `last4-threshold0.6-balanced_data-bce_pos1.0` | 0.8 | 0.613445 | 0.594090 | 0.907692 | 0.491429 | 1.172715 |
+| `last4-threshold0.6-balanced_data-bce_pos1.0-epoch8` | 0.8 | 0.613875 | 0.594090 | 0.907692 | 0.492366 | 1.172207 |
+| `last4-threshold0.7-balanced_data811-bce_pos1.0` (balanced test with YouSmile) | 0.8 | 0.695255 | 0.615385 | 0.885086 | 0.573529 | 1.092570 |
 
 ### Test dataset counts
 
