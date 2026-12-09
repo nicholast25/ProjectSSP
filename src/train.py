@@ -1,8 +1,10 @@
 """Fine-tune a Wav2Vec2 frame classifier for laughter segmentation."""
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -22,6 +24,9 @@ from transformers import (
     Wav2Vec2ForAudioFrameClassification,
     set_seed,
 )
+
+if TYPE_CHECKING:
+    from peft import PeftModel
 
 if __package__:
     from .laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
@@ -67,6 +72,53 @@ def load_laughter_model(
         model.classifier.requires_grad_(True)
 
     return model
+
+
+def load_omine_model(
+    *, train_last_n_layers: int | None = None
+) -> Wav2Vec2ForAudioFrameClassification:
+    """Load the published laughter weights and the matching backbone configuration."""
+    config = Wav2Vec2Config.from_pretrained(
+        BACKBONE_ID,
+        revision=BACKBONE_REVISION,
+        id2label={0: "laughter"},
+        label2id={"laughter": 0},
+    )
+    checkpoint = hf_hub_download(MODEL_ID, "model.safetensors", revision=MODEL_REVISION)
+    return load_laughter_model(checkpoint, config, train_last_n_layers=train_last_n_layers)
+
+
+def add_lora_adapter(
+    model: Wav2Vec2ForAudioFrameClassification,
+    *,
+    rank: int,
+    last_n_layers: int = 8,
+    layers: list[int] | None = None,
+) -> "PeftModel":
+    """Wrap the published model with trainable attention adapters and laughter head."""
+    from peft import LoraConfig, get_peft_model
+
+    layer_count = model.config.num_hidden_layers
+    if layers is None:
+        layer_indices = list(range(max(0, layer_count - last_n_layers), layer_count))
+    else:
+        layer_indices = sorted({layer - 1 for layer in layers})
+        if not layer_indices or layer_indices[0] < 0 or layer_indices[-1] >= layer_count:
+            raise ValueError(f"LoRA blocks must be between 1 and {layer_count}")
+    model.name_or_path = MODEL_ID
+    return get_peft_model(
+        model,
+        LoraConfig(
+            revision=MODEL_REVISION,
+            r=rank,
+            lora_alpha=2 * rank,
+            lora_dropout=0.05,
+            target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+            layers_to_transform=layer_indices,
+            layers_pattern="layers",
+            modules_to_save=["classifier"],
+        ),
+    )
 
 
 class LaughterTrainer(Trainer):
@@ -153,6 +205,33 @@ def window_detection_metrics(prediction: EvalPrediction) -> dict[str, float]:
     return score_window_detections(prediction.label_ids, detected)
 
 
+def calibrated_window_detection_metrics(prediction: EvalPrediction) -> dict[str, float]:
+    """Choose a threshold by overall validation window F1."""
+    labels = prediction.label_ids
+    scores = expit(prediction.predictions.squeeze(-1))
+    threshold = WINDOW_DETECTION_THRESHOLD
+    if scores.shape[1] >= MIN_POS_FRAME:
+        valid_scores = np.where(labels != IGNORE_INDEX, scores, -1)
+        runs = np.lib.stride_tricks.sliding_window_view(
+            valid_scores, window_shape=MIN_POS_FRAME, axis=1
+        )
+        # A window passes when its strongest consecutive run clears the cutoff.
+        window_scores = runs.min(axis=-1).max(axis=1)
+        thresholds = np.arange(1, 100) / 100
+        predicted = window_scores[:, None] >= thresholds.astype(scores.dtype)
+        expected = (labels == 1).any(axis=1)
+        true_positives = (expected[:, None] & predicted).sum(axis=0)
+        f1 = 2 * true_positives / (expected.sum() + predicted.sum(axis=0)).clip(min=1)
+        best = np.flatnonzero(f1 == f1.max())
+        nearest_default = np.abs(thresholds[best] - WINDOW_DETECTION_THRESHOLD).argmin()
+        threshold = float(thresholds[best[nearest_default]])
+
+    return {
+        **score_window_detections(labels, scores >= threshold),
+        "threshold": threshold,
+    }
+
+
 def score_window_detections(
     labels: np.ndarray, detected: np.ndarray
 ) -> dict[str, float]:
@@ -201,23 +280,32 @@ def train(config: "LaughterTrainingArguments", manifests: ManifestArguments) -> 
     feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(
         BACKBONE_ID, revision=BACKBONE_REVISION
     )
-    model_config = Wav2Vec2Config.from_pretrained(
-        BACKBONE_ID,
-        revision=BACKBONE_REVISION,
-        id2label={0: "laughter"},
-        label2id={"laughter": 0},
-    )
-    checkpoint = hf_hub_download(MODEL_ID, "model.safetensors", revision=MODEL_REVISION)
-    model = load_laughter_model(
-        checkpoint, model_config, train_last_n_layers=config.train_last_n_layers
-    )
+    model = load_omine_model(train_last_n_layers=config.train_last_n_layers)
+    compute_metrics = window_detection_metrics
+    if config.lora_rank is not None:
+        model = add_lora_adapter(
+            model,
+            rank=config.lora_rank,
+            last_n_layers=config.lora_last_n_layers,
+            layers=config.lora_layers,
+        )
+        if config.resume_from_checkpoint is not None:
+            adapter = model.peft_config["default"]
+            adapter_path = Path(config.resume_from_checkpoint) / "adapter_config.json"
+            saved_adapter = json.loads(adapter_path.read_text(encoding="utf-8"))
+            if (
+                saved_adapter["r"] != adapter.r
+                or saved_adapter["layers_to_transform"] != adapter.layers_to_transform
+            ):
+                raise ValueError("LoRA checkpoint must match the rank and transformer blocks")
+        compute_metrics = calibrated_window_detection_metrics
     trainer = LaughterTrainer(
         model=model,
         args=config,
         data_collator=LaughterDataCollator(feature_extractor, model.config),
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
-        compute_metrics=window_detection_metrics,
+        compute_metrics=compute_metrics,
     )
     result = trainer.train(resume_from_checkpoint=config.resume_from_checkpoint)
     trainer.save_model()
@@ -243,7 +331,33 @@ class LaughterTrainingArguments(TrainingArguments):
         },
     )
 
+    lora_rank: int | None = field(
+        default=None,
+        metadata={"help": "Enable Omine LoRA with this rank. Try 16 for a first run."},
+    )
+    lora_last_n_layers: int = field(
+        default=8,
+        metadata={"help": "Add LoRA to this many final attention blocks."},
+    )
+    lora_layers: list[int] | None = field(
+        default=None,
+        metadata={"help": "One-based LoRA block numbers. Overrides --lora_last_n_layers."},
+    )
+
     def __post_init__(self) -> None:
+        if self.lora_layers is not None and self.lora_rank is None:
+            raise ValueError("--lora_layers requires --lora_rank")
+        if self.lora_rank is not None:
+            if self.lora_rank < 1 or self.lora_last_n_layers < 1:
+                raise ValueError("LoRA rank and layer count must be positive")
+            if self.train_last_n_layers is not None:
+                raise ValueError("--train_last_n_layers cannot be used with --lora_rank")
+        if self.learning_rate is None:
+            self.learning_rate = 1e-4 if self.lora_rank is not None else 5e-6
+        if self.dataloader_drop_last is None:
+            self.dataloader_drop_last = self.lora_rank is None
+        if self.ignore_data_skip is None:
+            self.ignore_data_skip = self.lora_rank is None
         if self.load_best_model_at_end is None:
             eval_strategy = getattr(
                 self, "eval_strategy", getattr(self, "evaluation_strategy", "no")
@@ -260,7 +374,9 @@ class LaughterTrainingArguments(TrainingArguments):
                 self.use_cpu or self.bf16 or getattr(self, "no_cuda", False)
             )
         super().__post_init__()
-        if self.train_last_n_layers is not None and self.gradient_checkpointing:
+        if self.gradient_checkpointing and (
+            self.train_last_n_layers is not None or self.lora_rank is not None
+        ):
             checkpointing_kwargs = self.gradient_checkpointing_kwargs or {}
             if checkpointing_kwargs.get("use_reentrant"):
                 raise ValueError("Layer freezing requires non-reentrant gradient checkpointing")
@@ -281,7 +397,7 @@ def parse_training_args(
     )
     parser.set_defaults(
         do_train=True,
-        learning_rate=5e-6,
+        learning_rate=None,
         optim="adamw_torch",
         adam_epsilon=1e-6,
         weight_decay=0.0,
@@ -292,8 +408,8 @@ def parse_training_args(
         per_device_train_batch_size=5,
         per_device_eval_batch_size=5,
         gradient_accumulation_steps=1,
-        dataloader_drop_last=True,
-        ignore_data_skip=True,
+        dataloader_drop_last=None,
+        ignore_data_skip=None,
         fp16=None,
         seed=42,
         log_level="debug",

@@ -16,6 +16,9 @@ dependencies = [
   "transformers[torch]",
 ]
 
+[project.optional-dependencies]
+lora = ["peft>=0.20.0", "transformers>=5.20.2"]
+
 [tool.uv.sources]
 torch = { index = "pytorch-cu130" }
 torchvision = { index = "pytorch-cu130" }

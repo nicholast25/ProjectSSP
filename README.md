@@ -126,6 +126,48 @@ Add `--resume_from_checkpoint` and the checkpoint path to the command.
 The option `--ignore_data_skip false` tells the Trainer to skip the batches
 that it processed before the checkpoint.
 
+## Train an Omine LoRA adapter
+
+Set up the project environment first, then install PEFT.
+
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+& $python -m pip install "peft>=0.20.0" "transformers>=5.20.2"
+
+$train = "artifacts/data_preparation/real_train_oversampled_positive_to_match_negatives.jsonl"
+$val = "artifacts/data_preparation/real_window_manifest_validation.jsonl"
+$test = "artifacts/data_preparation/real_window_manifest_test.jsonl"
+
+& $python -m src.train --train_manifest $train --validation_manifest $val `
+    --output_dir output/omine-lora-r16 --lora_rank 16 --warmup_steps 100 `
+    --per_device_train_batch_size 2 --gradient_accumulation_steps 2 `
+    --gradient_checkpointing true --save_total_limit 2
+
+& $python -m src.evaluate --model_dir output/omine-lora-r16 --test_manifest $test
+```
+
+The training manifest above keeps the real training windows and oversamples
+positives. The adapter updates attention projections in the last eight
+encoder blocks and trains the Omine laughter head. Rank 16 and a learning
+rate of `1e-4` are starting settings. Use `--lora_last_n_layers` and
+`--learning_rate` to change them. The pilot uses the default 2,500 optimizer
+steps. Add `--max_steps -1 --num_train_epochs 5` for a five-epoch run.
+
+The Trainer selects the checkpoint by overall validation window F1 and
+saves its threshold in `eval_results.json`. The evaluator loads the adapter
+on the pinned Omine weights and uses that threshold. To calibrate the
+existing clean-data fine-tune on the same validation windows and compare,
+run the following command.
+
+```powershell
+& $python -m src.evaluate --model_dir output/last4balanced_new_clean_data `
+    --validation_manifest $val --test_manifest $test --output output/last4balanced_new_clean_data/calibrated_test_results.json
+```
+
+Compare `results.overall.window_level.f1` in the two reports. Both evaluations
+use the same test windows and the same rule of 10 consecutive positive
+frames. YouSmile stays in the test data.
+
 ## Compare the results
 
 From the project root, run the evaluator on each saved model.
@@ -148,7 +190,7 @@ YouSmile appears only in the test split.
 The evaluator saves `test_results.json` in the model directory and gives overall
 scores and scores for each corpus in the test manifest.
 
-The default laughter probability threshold is `0.5`. The Trainer saves
+The default laughter probability threshold is `0.7`. The Trainer saves
 validation scores in `eval_results.json`.
 
 Use the same test manifest and threshold for both models. To use a different
@@ -158,8 +200,9 @@ threshold, add `--threshold` and its value. If a test report exists, use
 Compare `results.overall.frame_level.f1` for both models. Report
 `results.YouSmile.frame_level.f1` separately.
 
-Window-level F1 measures whether the model detects any laughter in each
-window. Frame-level F1 compares each valid frame prediction with its label.
+For window-level F1, the model must predict laughter in at least 10
+consecutive valid frames. A window with any labeled laughter frame counts as
+positive. Frame-level F1 compares each valid frame prediction with its label.
 
 ## Run without validation
 
