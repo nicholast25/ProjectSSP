@@ -43,3 +43,4 @@ uv.lock
 test.ipynb
 .pytest_cache/
 TODO.md
+report.md
