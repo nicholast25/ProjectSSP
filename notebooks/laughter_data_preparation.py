@@ -39,7 +39,10 @@ SR = 16_000
 WINDOW_SECONDS = 7.0
 WINDOW_SAMPLES = int(SR * WINDOW_SECONDS)
 MODEL_FRAMES = 349
-MIN_LAUGHTER_SECONDS = 0.30
+MAX_REAL_LAUGHTER_GAP_SECONDS = 0.20
+MIN_REAL_LAUGHTER_SECONDS = 0.20
+SYNTHETIC_LAUGHTER_MERGE_GAP_SECONDS = 0.20
+MIN_SYNTHETIC_EPISODE_SECONDS = 0.30
 NEGATIVE_GUARD_SECONDS = 0.20
 SEED = 42
 NEW_SYNTHESIS_DATASET = "NewSynthesis"
@@ -168,7 +171,16 @@ def audio_duration(path: Path, fallback: float | None = None) -> float:
     return _audio_duration_info(path, fallback=fallback)[0]
 
 
-def merge_intervals(intervals: Iterable[dict[str, float]]) -> list[dict[str, float]]:
+def merge_intervals(
+    intervals: Iterable[dict[str, float]], max_gap_seconds: float = 0.0
+) -> list[dict[str, float]]:
+    """Merge overlapping intervals, optionally bridging gaps below a threshold.
+
+    A gap exactly equal to ``max_gap_seconds`` stays separate. With the default
+    of zero, the function keeps its original overlap/adjacency behavior.
+    """
+    if max_gap_seconds < 0:
+        raise ValueError("max_gap_seconds must be non-negative")
     valid = sorted(
         (
             {"start_sec": float(x["start_sec"]), "end_sec": float(x["end_sec"])}
@@ -179,11 +191,107 @@ def merge_intervals(intervals: Iterable[dict[str, float]]) -> list[dict[str, flo
     )
     merged: list[dict[str, float]] = []
     for item in valid:
-        if not merged or item["start_sec"] > merged[-1]["end_sec"]:
+        if not merged:
             merged.append(dict(item))
-        else:
+            continue
+        gap = item["start_sec"] - merged[-1]["end_sec"]
+        should_merge = gap <= 0.0 or (
+            max_gap_seconds > 0.0
+            and gap < max_gap_seconds
+            and not math.isclose(gap, max_gap_seconds, abs_tol=1e-9)
+        )
+        if should_merge:
             merged[-1]["end_sec"] = max(merged[-1]["end_sec"], item["end_sec"])
+        else:
+            merged.append(dict(item))
     return merged
+
+
+def clean_real_laughter_sources(
+    sources: list[Source],
+) -> tuple[list[Source], dict[str, Any]]:
+    """Merge nearby laughter labels and remove events shorter than 0.2 seconds.
+
+    This runs before source-level split assignment, so train, validation, and
+    test windows all use the same cleaned annotation policy.
+    """
+    cleaned_sources: list[Source] = []
+    by_dataset: dict[str, dict[str, int]] = {}
+    overall = {
+        "sources_before": 0,
+        "sources_after": 0,
+        "positive_sources_before": 0,
+        "positive_sources_after": 0,
+        "negative_sources_created": 0,
+        "intervals_before": 0,
+        "intervals_after_gap_merge": 0,
+        "short_intervals_removed": 0,
+        "intervals_after_cleaning": 0,
+    }
+
+    for source in sources:
+        original_intervals = [dict(interval) for interval in source.intervals]
+        merged_intervals = merge_intervals(
+            original_intervals,
+            max_gap_seconds=MAX_REAL_LAUGHTER_GAP_SECONDS,
+        )
+        retained_intervals = [
+            interval
+            for interval in merged_intervals
+            if (
+                interval["end_sec"] - interval["start_sec"]
+                >= MIN_REAL_LAUGHTER_SECONDS
+                or math.isclose(
+                    interval["end_sec"] - interval["start_sec"],
+                    MIN_REAL_LAUGHTER_SECONDS,
+                    abs_tol=1e-9,
+                )
+            )
+        ]
+        updated = Source(**asdict(source))
+        updated.intervals = retained_intervals
+        updated.label_type = "positive" if retained_intervals else "negative"
+        cleaned_sources.append(updated)
+
+        stats = by_dataset.setdefault(
+            source.dataset,
+            {
+                "sources_before": 0,
+                "sources_after": 0,
+                "positive_sources_before": 0,
+                "positive_sources_after": 0,
+                "negative_sources_created": 0,
+                "intervals_before": 0,
+                "intervals_after_gap_merge": 0,
+                "short_intervals_removed": 0,
+                "intervals_after_cleaning": 0,
+            },
+        )
+        source_stats = {
+            "sources_before": 1,
+            "sources_after": 1,
+            "positive_sources_before": int(bool(original_intervals)),
+            "positive_sources_after": int(bool(retained_intervals)),
+            "negative_sources_created": int(
+                bool(original_intervals) and not retained_intervals
+            ),
+            "intervals_before": len(original_intervals),
+            "intervals_after_gap_merge": len(merged_intervals),
+            "short_intervals_removed": len(merged_intervals)
+            - len(retained_intervals),
+            "intervals_after_cleaning": len(retained_intervals),
+        }
+        for key, value in source_stats.items():
+            stats[key] += value
+            overall[key] += value
+
+    return cleaned_sources, {
+        "policy": "merge_laughter_gaps_then_remove_short_intervals_before_split",
+        "merge_gap_seconds_strictly_less_than": MAX_REAL_LAUGHTER_GAP_SECONDS,
+        "minimum_retained_interval_seconds": MIN_REAL_LAUGHTER_SECONDS,
+        "overall": overall,
+        "by_dataset": by_dataset,
+    }
 
 
 def intervals_overlap(
@@ -372,7 +480,7 @@ def _annotation_intervals(row: pd.Series) -> list[dict[str, float]]:
 
 
 def load_audioset_sources(root: Path) -> list[Source]:
-    audio_root = root / "data" / "AudioSet-Gillick"/"annotations_audio"
+    audio_root = root / "data" / "AudioSet-Gillick"
     laughter_csv = _find_csv(audio_root, "clean_laughter_annotations.csv")
     distractor_csv = _find_csv(audio_root, "clean_distractor_annotations.csv")
     laughter = pd.read_csv(laughter_csv, dtype=str).fillna("")
@@ -930,7 +1038,10 @@ def build_synthetic_pools(
         "source_datasets": sorted({source.dataset for source in sources}),
         "dataset": NEW_SYNTHESIS_DATASET,
         "environment_sources": environment_paths or [],
-        "min_laughter_seconds": MIN_LAUGHTER_SECONDS,
+        "min_laughter_episode_seconds": MIN_SYNTHETIC_EPISODE_SECONDS,
+        "merge_laughter_gap_seconds_strictly_less_than": (
+            SYNTHETIC_LAUGHTER_MERGE_GAP_SECONDS
+        ),
         "max_laughter_episodes": 4,
         "environment_rules": {
             "pre_laughter_irmas_probability": OMINE_PRE_LAUGHTER_MUSIC_PROB,
@@ -952,9 +1063,11 @@ def build_synthetic_pools(
 def split_nonsilent_segments(
     audio: np.ndarray,
     top_db: float = 40.0,
-    min_silence_seconds: float = 0.27,
+    min_silence_seconds: float = SYNTHETIC_LAUGHTER_MERGE_GAP_SECONDS,
 ) -> list[tuple[int, int]]:
-    """Return nonsilent regions using Omine/Data.py-style silence settings."""
+    """Return active episodes, joining gaps below 0.2 seconds and dropping
+    episodes shorter than 0.3 seconds.
+    """
     audio = np.asarray(audio, dtype=np.float32)
     if not len(audio):
         return []
@@ -976,18 +1089,20 @@ def split_nonsilent_segments(
     return [
         (start, end)
         for start, end in merged
-        if end - start >= int(MIN_LAUGHTER_SECONDS * SR)
+        if end - start >= int(MIN_SYNTHETIC_EPISODE_SECONDS * SR)
     ]
 
 
 def extract_first_laughter_episode(audio: np.ndarray) -> np.ndarray:
-    """Keep the first >=0.3-second nonsilent episode, with a 0.1-second lead-in."""
+    """Return the first usable episode; continue if trimming makes one too short."""
     segments = split_nonsilent_segments(audio)
-    if not segments:
-        return np.zeros(0, dtype=np.float32)
-    start, end = segments[0]
-    start = max(0, start - int(0.1 * SR))
-    return np.asarray(audio[start:end], dtype=np.float32)
+    min_samples = int(MIN_SYNTHETIC_EPISODE_SECONDS * SR)
+    for start, end in segments:
+        start = max(0, start - int(0.1 * SR))
+        candidate = trim_silence(np.asarray(audio[start:end], dtype=np.float32))
+        if len(candidate) >= min_samples:
+            return candidate
+    return np.zeros(0, dtype=np.float32)
 
 
 def _low_pass_filter(
@@ -1353,6 +1468,67 @@ def augment_base_audio(
     return _amplify_quiet_sections(audio), applied
 
 
+def _merge_synthetic_laughter_events(
+    events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge inserted events across gaps under 0.2 seconds and enforce 0.3 s."""
+    ordered = sorted(events, key=lambda event: (event["start_sec"], event["end_sec"]))
+    clusters: list[dict[str, Any]] = []
+    for event in ordered:
+        member = {
+            key: value
+            for key, value in event.items()
+            if key not in {"start_sec", "end_sec"}
+        }
+        if not clusters:
+            clusters.append(
+                {
+                    "start_sec": float(event["start_sec"]),
+                    "end_sec": float(event["end_sec"]),
+                    "members": [member],
+                }
+            )
+            continue
+        gap = float(event["start_sec"]) - clusters[-1]["end_sec"]
+        if gap <= 0.0 or (
+            gap < SYNTHETIC_LAUGHTER_MERGE_GAP_SECONDS
+            and not math.isclose(
+                gap, SYNTHETIC_LAUGHTER_MERGE_GAP_SECONDS, abs_tol=1e-9
+            )
+        ):
+            clusters[-1]["end_sec"] = max(
+                clusters[-1]["end_sec"], float(event["end_sec"])
+            )
+            clusters[-1]["members"].append(member)
+        else:
+            clusters.append(
+                {
+                    "start_sec": float(event["start_sec"]),
+                    "end_sec": float(event["end_sec"]),
+                    "members": [member],
+                }
+            )
+    return [
+        {
+            "start_sec": cluster["start_sec"],
+            "end_sec": cluster["end_sec"],
+            "duration_sec": cluster["end_sec"] - cluster["start_sec"],
+            "merged_episode_count": len(cluster["members"]),
+            "members": cluster["members"],
+        }
+        for cluster in clusters
+        if (
+            cluster["end_sec"] - cluster["start_sec"]
+            >= MIN_SYNTHETIC_EPISODE_SECONDS
+            or math.isclose(
+                cluster["end_sec"] - cluster["start_sec"],
+                MIN_SYNTHETIC_EPISODE_SECONDS,
+                abs_tol=1e-9,
+            )
+        )
+    ]
+
+
 class SyntheticSampler:
     """Generate one synthetic 7-second example from the new-data training pools."""
 
@@ -1364,29 +1540,82 @@ class SyntheticSampler:
     def _choose_laughter(
         self, apply_augmentation: bool = True
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        source = self.pool["laughter_sources"][
-            int(self.rng.integers(len(self.pool["laughter_sources"])))
-        ]
-        interval = source["intervals"][int(self.rng.integers(len(source["intervals"])))]
-        audio = load_interval_audio(
-            source["audio_path"], interval["start_sec"], interval["end_sec"]
-        )
-        audio = extract_first_laughter_episode(audio)
-        if len(audio) < int(MIN_LAUGHTER_SECONDS * SR):
-            return np.zeros(0, dtype=np.float32), {
-                "source_id": source["source_id"],
-                "interval": interval,
-                "augmentation": [],
-            }
-        audio = trim_silence(audio, top_db=40)
-        augmentation = []
-        if apply_augmentation:
-            audio, augmentation = augment_laughter_clip(audio, self.rng)
-        return audio.astype(np.float32, copy=False), {
-            "source_id": source["source_id"],
-            "interval": interval,
-            "augmentation": augmentation,
+        sources = self.pool["laughter_sources"]
+        min_samples = int(MIN_SYNTHETIC_EPISODE_SECONDS * SR)
+        for source_index in self.rng.permutation(len(sources)):
+            source = sources[int(source_index)]
+            intervals = source["intervals"]
+            for interval_index in self.rng.permutation(len(intervals)):
+                interval = intervals[int(interval_index)]
+                audio = load_interval_audio(
+                    source["audio_path"], interval["start_sec"], interval["end_sec"]
+                )
+                # Merge sub-0.2-second gaps and advance to the next active
+                # episode when a candidate does not survive the 0.3 s filter.
+                audio = extract_first_laughter_episode(audio)
+                if len(audio) < min_samples:
+                    continue
+                audio = trim_silence(audio, top_db=40)
+                if len(audio) < min_samples:
+                    continue
+                augmentation = []
+                if apply_augmentation:
+                    audio, augmentation = augment_laughter_clip(audio, self.rng)
+                # Speed changes may shorten an episode below the requirement.
+                if len(audio) < min_samples:
+                    continue
+                return audio.astype(np.float32, copy=False), {
+                    "source_id": source["source_id"],
+                    "interval": interval,
+                    "augmentation": augmentation,
+                }
+        return np.zeros(0, dtype=np.float32), {
+            "source_id": None,
+            "interval": None,
+            "augmentation": [],
         }
+
+    def _insert_laughter(
+        self,
+        waveform: np.ndarray,
+        laugh: np.ndarray,
+        info: dict[str, Any],
+        events: list[dict[str, Any]],
+    ) -> bool:
+        """Insert an episode only if at least 0.3 seconds remain in the window."""
+        min_samples = int(MIN_SYNTHETIC_EPISODE_SECONDS * SR)
+        if len(laugh) < min_samples:
+            return False
+        if len(laugh) > WINDOW_SAMPLES:
+            offset = int(self.rng.integers(0, len(laugh) - WINDOW_SAMPLES + 1))
+            laugh = laugh[offset : offset + WINDOW_SAMPLES]
+
+        margin = len(laugh) // 3
+        lower = max(-margin, min_samples - len(laugh))
+        upper = min(
+            WINDOW_SAMPLES - min(SR, len(laugh)),
+            WINDOW_SAMPLES - min_samples,
+        )
+        if upper < lower:
+            return False
+        start = int(self.rng.integers(lower, upper + 1))
+        visible_start = max(0, start)
+        visible_end = min(WINDOW_SAMPLES, start + len(laugh))
+        if visible_end - visible_start < min_samples:
+            return False
+
+        laugh_start = max(0, -start)
+        laugh_end = laugh_start + (visible_end - visible_start)
+        waveform[visible_start:visible_end] *= float(self.rng.uniform(0.01, 0.95))
+        waveform[visible_start:visible_end] += laugh[laugh_start:laugh_end]
+        events.append(
+            {
+                "start_sec": visible_start / SR,
+                "end_sec": visible_end / SR,
+                **info,
+            }
+        )
+        return True
 
     def _make_crowd_laughter(self) -> tuple[np.ndarray, dict[str, Any]]:
         crowd = np.zeros(WINDOW_SAMPLES, dtype=np.float32)
@@ -1394,7 +1623,7 @@ class SyntheticSampler:
         used = 0
         for _ in range(count):
             laugh, _ = self._choose_laughter(apply_augmentation=False)
-            if len(laugh) < int(MIN_LAUGHTER_SECONDS * SR):
+            if len(laugh) < int(MIN_SYNTHETIC_EPISODE_SECONDS * SR):
                 continue
             laugh, effects = augment_laughter_clip(laugh, self.rng)
             if pedalboard is not None:
@@ -1449,75 +1678,50 @@ class SyntheticSampler:
             "num_laughter_episodes_requested": 0,
         }
         if positive:
-            # A positive training example must contain at least one laughter
-            # episode. The previous 0-4 sampling could create files labelled
-            # positive while their frame labels were all zero.
+            # A positive file must contain at least one real inserted laughter
+            # episode. Every visible insertion is at least 0.3 seconds long.
             count = int(self.rng.integers(1, 5))
             metadata["num_laughter_episodes_requested"] = count
+            inserted_events: list[dict[str, Any]] = []
             for _ in range(count):
                 if self.rng.random() < 0.05:
                     laugh, info = self._make_crowd_laughter()
                 else:
                     laugh, info = self._choose_laughter()
-                if len(laugh) < int(MIN_LAUGHTER_SECONDS * SR):
-                    continue
-                margin = len(laugh) // 3
-                lower = -margin
-                upper = WINDOW_SAMPLES - min(SR, len(laugh))
-                start = int(self.rng.integers(lower, max(lower + 1, upper + 1)))
-                visible_start = max(0, start)
-                visible_end = min(WINDOW_SAMPLES, start + len(laugh))
-                if visible_end <= visible_start:
-                    continue
-                laugh_start = max(0, -start)
-                laugh_end = laugh_start + (visible_end - visible_start)
-                # Omine attenuates the base audio underneath the inserted laugh.
-                waveform[visible_start:visible_end] *= float(
-                    self.rng.uniform(0.01, 0.95)
-                )
-                waveform[visible_start:visible_end] += laugh[laugh_start:laugh_end]
-                labels[visible_start:visible_end] = 1
-                metadata["laughter"].append(
-                    {
-                        "start_sec": visible_start / SR,
-                        "end_sec": visible_end / SR,
-                        **info,
-                    }
-                )
-            # A source interval can still be unusable after trimming. Retry
-            # the positive sample so it cannot be saved as an all-zero file.
-            if not metadata["laughter"]:
-                for _ in range(20):
-                    laugh, info = self._choose_laughter()
-                    if len(laugh) < int(MIN_LAUGHTER_SECONDS * SR):
-                        continue
-                    margin = len(laugh) // 3
-                    lower = -margin
-                    upper = WINDOW_SAMPLES - min(SR, len(laugh))
-                    start = int(self.rng.integers(lower, max(lower + 1, upper + 1)))
-                    visible_start = max(0, start)
-                    visible_end = min(WINDOW_SAMPLES, start + len(laugh))
-                    if visible_end <= visible_start:
-                        continue
-                    laugh_start = max(0, -start)
-                    laugh_end = laugh_start + (visible_end - visible_start)
-                    waveform[visible_start:visible_end] *= float(
-                        self.rng.uniform(0.01, 0.95)
-                    )
-                    waveform[visible_start:visible_end] += laugh[laugh_start:laugh_end]
-                    labels[visible_start:visible_end] = 1
-                    metadata["laughter"].append(
-                        {
-                            "start_sec": visible_start / SR,
-                            "end_sec": visible_end / SR,
-                            **info,
-                        }
-                    )
+                if len(laugh) >= int(MIN_SYNTHETIC_EPISODE_SECONDS * SR):
+                    self._insert_laughter(waveform, laugh, info, inserted_events)
+
+            # Retry until at least one valid clip is inserted; do not emit a
+            # positive-labelled sample with no laughter.
+            for _ in range(20):
+                if inserted_events:
                     break
-                if not metadata["laughter"]:
-                    raise RuntimeError(
-                        "Could not create a valid laughter episode for a positive synthetic sample."
-                    )
+                laugh, info = self._choose_laughter()
+                self._insert_laughter(waveform, laugh, info, inserted_events)
+            if not inserted_events:
+                raise RuntimeError(
+                    "Could not create a valid >=0.3-second laughter episode for a positive synthetic sample."
+                )
+
+            metadata["laughter_merge_gap_seconds_strictly_less_than"] = (
+                SYNTHETIC_LAUGHTER_MERGE_GAP_SECONDS
+            )
+            metadata["minimum_laughter_episode_seconds"] = (
+                MIN_SYNTHETIC_EPISODE_SECONDS
+            )
+            metadata["laughter"] = _merge_synthetic_laughter_events(inserted_events)
+            if not metadata["laughter"]:
+                raise RuntimeError(
+                    "Laughter cleanup removed every episode from a positive synthetic sample."
+                )
+            # Rebuild the mask from merged events so the filled <0.2-second
+            # gaps in each continuous laughter segment are labelled positive.
+            for episode in metadata["laughter"]:
+                start_idx = max(0, min(WINDOW_SAMPLES, round(episode["start_sec"] * SR)))
+                end_idx = max(0, min(WINDOW_SAMPLES, round(episode["end_sec"] * SR)))
+                if end_idx - start_idx < int(MIN_SYNTHETIC_EPISODE_SECONDS * SR):
+                    raise RuntimeError("A synthetic laughter label is shorter than 0.3 seconds.")
+                labels[start_idx:end_idx] = 1
         waveform, base_effects_after = augment_base_audio(
             waveform, self.rng, self.environment_paths, stage="after", labels=labels
         )
@@ -1723,6 +1927,7 @@ def prepare_all(
         )
     sources, exclusion_report = exclude_invalid_sources(sources, duration_report)
     duration_report["exclusion"] = exclusion_report
+    sources, label_cleaning_report = clean_real_laughter_sources(sources)
     sources = assign_splits(sources, fold_id=fold_id, seed=SEED)
     windows = build_real_windows(sources)
 
@@ -1789,7 +1994,9 @@ def prepare_all(
     )
     write_json(output / "synthetic_pool_manifest.json", pools)
     write_json(output / "label_duration_report.json", duration_report)
+    write_json(output / "laughter_label_cleaning_report.json", label_cleaning_report)
     summary = summarize(sources, windows, pools, synthetic_sources, duration_report)
+    summary["label_cleaning"] = label_cleaning_report
     summary["config"] = {
         "root": str(root),
         "output_dir": str(output),
@@ -1797,6 +2004,16 @@ def prepare_all(
         "window_seconds": WINDOW_SECONDS,
         "window_samples": WINDOW_SAMPLES,
         "model_frames": MODEL_FRAMES,
+        "real_laughter_merge_gap_seconds_strictly_less_than": (
+            MAX_REAL_LAUGHTER_GAP_SECONDS
+        ),
+        "minimum_real_laughter_interval_seconds": MIN_REAL_LAUGHTER_SECONDS,
+        "synthetic_laughter_merge_gap_seconds_strictly_less_than": (
+            SYNTHETIC_LAUGHTER_MERGE_GAP_SECONDS
+        ),
+        "minimum_synthetic_laughter_episode_seconds": (
+            MIN_SYNTHETIC_EPISODE_SECONDS
+        ),
         "ami_fold_id": fold_id,
         "seed": SEED,
         "new_synthesis_root": str(new_synthesis_root) if new_synthesis_root else None,
@@ -1813,6 +2030,7 @@ def prepare_all(
         "synthetic_sources": synthetic_sources,
         "synthetic_pools": pools,
         "label_duration_report": duration_report,
+        "label_cleaning_report": label_cleaning_report,
         "summary": summary,
         "output_dir": output,
     }

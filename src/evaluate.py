@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -14,18 +15,29 @@ from transformers import (
     Wav2Vec2ForAudioFrameClassification,
 )
 
+if TYPE_CHECKING:
+    from peft import PeftModel
+
 if __package__:
     from .laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
     from .train import (
+        MODEL_ID,
+        MODEL_REVISION,
         WINDOW_DETECTION_THRESHOLD,
         LaughterTrainer,
+        calibrated_window_detection_metrics,
+        load_omine_model,
         score_window_detections,
     )
 else:
     from laughter_data import IGNORE_INDEX, LaughterDataCollator, WindowDataset
     from train import (
+        MODEL_ID,
+        MODEL_REVISION,
         WINDOW_DETECTION_THRESHOLD,
         LaughterTrainer,
+        calibrated_window_detection_metrics,
+        load_omine_model,
         score_window_detections,
     )
 
@@ -53,16 +65,39 @@ def _score(labels: np.ndarray, detected: np.ndarray) -> dict[str, object]:
     }
 
 
-def _evaluate(model_dir: Path, manifest: Path, threshold: float) -> dict[str, object]:
+def load_evaluation_model(model_dir: Path) -> "Wav2Vec2ForAudioFrameClassification | PeftModel":
+    """Restore a complete model or a local adapter on its pinned Omine base."""
+    adapter_config = model_dir / "adapter_config.json"
+    if not adapter_config.is_file():
+        return Wav2Vec2ForAudioFrameClassification.from_pretrained(
+            model_dir, local_files_only=True
+        )
+
+    metadata = json.loads(adapter_config.read_text(encoding="utf-8"))
+    if (metadata.get("base_model_name_or_path"), metadata.get("revision")) != (
+        MODEL_ID,
+        MODEL_REVISION,
+    ):
+        raise ValueError("The adapter must use ProjectSSP's pinned Omine checkpoint")
+    from peft import PeftModel
+
+    return PeftModel.from_pretrained(load_omine_model(), model_dir, local_files_only=True)
+
+
+def _evaluate(
+    model_dir: Path,
+    manifest: Path,
+    threshold: float,
+    *,
+    validation_manifest: Path | None = None,
+) -> dict[str, object]:
     dataset = WindowDataset(manifest, "test")
     with manifest.open(encoding="utf-8-sig") as records:
         corpora = np.array(
             [json.loads(line)["dataset"] for line in records if line.strip()]
         )
 
-    model = Wav2Vec2ForAudioFrameClassification.from_pretrained(
-        model_dir, local_files_only=True
-    )
+    model = load_evaluation_model(model_dir)
     feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(
         model_dir, local_files_only=True
     )
@@ -80,6 +115,16 @@ def _evaluate(model_dir: Path, manifest: Path, threshold: float) -> dict[str, ob
         ),
         data_collator=LaughterDataCollator(feature_extractor, model.config),
     )
+    calibration = {}
+    if validation_manifest is not None:
+        validation = trainer.predict(WindowDataset(validation_manifest, "validation"))
+        metrics = calibrated_window_detection_metrics(validation)
+        threshold = metrics["threshold"]
+        calibration = {
+            "validation_manifest": validation_manifest.as_posix(),
+            "validation_window_f1": metrics["f1"],
+        }
+
     prediction = trainer.predict(dataset)
     labels = prediction.label_ids
     logits = prediction.predictions
@@ -99,6 +144,7 @@ def _evaluate(model_dir: Path, manifest: Path, threshold: float) -> dict[str, ob
         "model_dir": model_dir.as_posix(),
         "test_manifest": manifest.as_posix(),
         "laughter_probability_threshold": threshold,
+        **calibration,
         "trainer_metrics": prediction.metrics,
         "results": results,
     }
@@ -111,17 +157,31 @@ def main() -> None:
         "--model_dir", type=Path, required=True, help="Saved run directory"
     )
     parser.add_argument("--test_manifest", type=Path, required=True)
-    parser.add_argument(
+    calibration = parser.add_mutually_exclusive_group()
+    calibration.add_argument(
         "--threshold",
         type=float,
-        default=WINDOW_DETECTION_THRESHOLD,
-        help="Laughter probability cutoff (default: %(default)s)",
+        help="Override the saved validation cutoff (0.7 if none is saved)",
+    )
+    calibration.add_argument(
+        "--validation_manifest",
+        type=Path,
+        help="Select a cutoff by validation window F1 before scoring the test set",
     )
     parser.add_argument(
         "--output", type=Path, help="Defaults to MODEL_DIR/test_results.json"
     )
     args = parser.parse_args()
-    if not 0 <= args.threshold <= 1:
+    threshold = args.threshold
+    if threshold is None:
+        metrics_path = args.model_dir / "eval_results.json"
+        metrics = (
+            json.loads(metrics_path.read_text(encoding="utf-8"))
+            if metrics_path.is_file() and args.validation_manifest is None
+            else {}
+        )
+        threshold = metrics.get("eval_threshold", WINDOW_DETECTION_THRESHOLD)
+    if not 0 <= threshold <= 1:
         parser.error("--threshold must be between 0 and 1")
 
     report_path = args.output or args.model_dir / "test_results.json"
@@ -130,7 +190,12 @@ def main() -> None:
             f"Report already exists: {report_path}. Choose another --output path."
         )
 
-    report = _evaluate(args.model_dir, args.test_manifest, args.threshold)
+    report = _evaluate(
+        args.model_dir,
+        args.test_manifest,
+        threshold,
+        validation_manifest=args.validation_manifest,
+    )
     report_text = json.dumps(report, indent=2) + "\n"
     with report_path.open("x", encoding="utf-8") as output:
         output.write(report_text)
